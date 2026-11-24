@@ -52,6 +52,20 @@ Swift 5.7+ / Xcode 14+ is required.
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 
+## Using Carthage
+
+1. Update the Cartfile with the following line: 
+    ```swift
+    github "at-internet/piano-analytics-apple" ~> 3.2
+    ```
+2. Save your Cartfile
+
+3. Run `carthage update --platform iOS` with the according platform (you may need to use the `--use-xcframeworks` option in case of failure)
+
+4. Add the dependency from Build/PianoAnalytics.xcframework in "Frameworks, Libraries, and Embedded Content"
+
+<p align="right">(<a href="#top">back to top</a>)</p>
+
 ## Using Cocoapods
 
 If you are new to Cocoapods, please refer to [CocoaPods documentation](https://guides.cocoapods.org/)
@@ -101,20 +115,6 @@ If you are new to Cocoapods, please refer to [CocoaPods documentation](https://g
 2. Save your Podfile
  
 3. Run `pod install`
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-## Using Carthage
-
-1. Update the Cartfile with the following line: 
-    ```swift
-    github "at-internet/piano-analytics-apple" ~> 3.2
-    ```
-2. Save your Cartfile
-
-3. Run `carthage update --platform iOS` with the according platform (you may need to use the `--use-xcframeworks` option in case of failure)
-
-4. Add the dependency from Build/PianoAnalytics.xcframework in "Frameworks, Libraries, and Embedded Content"
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 
