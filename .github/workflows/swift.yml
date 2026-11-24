@@ -1,23 +1,32 @@
-name: Swift
+name: Publish podspecs
+
+# CocoaPods trunk is read-only since December 2, 2026, so the podspecs are published
+# to the Piano specs repository (https://gitlab.com/piano-public/sdk/ios/legacy/specs).
 
 on:
   release:
     types: [created]
-
-env:
-  COCOAPODS_TRUNK_TOKEN: ${{ secrets.POD_TOKEN }}
+  workflow_dispatch:
 
 jobs:
-  build:
+  publish:
 
     runs-on: macos-latest
 
     steps:
-    - uses: actions/checkout@v3
-    - name: Install Cocoapods
+    - uses: actions/checkout@v4
+    - name: Install CocoaPods
       run: gem install cocoapods
-    - name: Cocoapods push PianoAnalytics
-      continue-on-error: true
-      run: pod trunk push PianoAnalytics.podspec
-    - name: Cocoapods push PianoAnalytics-AppExtension
-      run: pod trunk push PianoAnalytics-AppExtension.podspec
+    - name: Configure access to the Piano specs repository
+      env:
+        # Deploy key of the specs repository with write access
+        LEGACY_SPECS_SSH_KEY: ${{ secrets.LEGACY_SPECS_SSH_KEY }}
+      run: |
+        mkdir -p ~/.ssh && chmod 700 ~/.ssh
+        printf '%s\n' "$LEGACY_SPECS_SSH_KEY" > ~/.ssh/legacy_specs && chmod 600 ~/.ssh/legacy_specs
+        echo 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' >> ~/.ssh/known_hosts
+        printf 'Host gitlab.com\n  IdentityFile ~/.ssh/legacy_specs\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+        git config --global user.name 'github-actions[bot]'
+        git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+    - name: Publish podspecs
+      run: ./pod_release.sh

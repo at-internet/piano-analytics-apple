@@ -40,12 +40,32 @@ Swift 5.7+ / Xcode 14+ is required.
     - You can use this method if you want to configure your library without additional tagging (ex: like having your site and collect domain already configured in the built file). However, we suggest the NPM method if you use Build Tools (webpack etc.) 
 - Check the <a href="https://developers.atinternet-solutions.com/piano-analytics/"><strong>documentation</strong></a> for an overview of the functionalities and code examples
 
+## Using Swift Package Manager
+
+1. In your application click File > Add Packages...
+
+2. Paste the url of the public repository in the search box on the top right `https://github.com/at-internet/piano-analytics-apple`
+
+3. Select piano-analytics-apple package
+
+4. Click Add Package
+
+<p align="right">(<a href="#top">back to top</a>)</p>
+
 ## Using Cocoapods
 
 If you are new to Cocoapods, please refer to [CocoaPods documentation](https://guides.cocoapods.org/)
 
+> CocoaPods Trunk is read-only starting December 2, 2026, so new versions are published only to the
+> [Piano specs repository](https://gitlab.com/piano-public/sdk/ios/legacy/specs). Keep the CocoaPods CDN source
+> as well: it serves earlier versions and third-party dependencies. For new integrations we recommend
+> Swift Package Manager.
+
 1. Update your Podfile with the according line(s)  
     ```sh
+    source 'https://gitlab.com/piano-public/sdk/ios/legacy/specs.git'
+    source 'https://cdn.cocoapods.org/'
+
     # iOS Application
     pod "PianoAnalytics/iOS", ">=3.2"
     
@@ -69,6 +89,9 @@ If you are new to Cocoapods, please refer to [CocoaPods documentation](https://g
     
     If you do not have any other pods, your Podfile should look something like:
     ```sh
+    source 'https://gitlab.com/piano-public/sdk/ios/legacy/specs.git'
+    source 'https://cdn.cocoapods.org/'
+
     target 'MyProject' do
         pod "PianoAnalytics/iOS", ">=3.2"
         use_frameworks!
@@ -78,18 +101,6 @@ If you are new to Cocoapods, please refer to [CocoaPods documentation](https://g
 2. Save your Podfile
  
 3. Run `pod install`
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-## Using Swift Package Manager
-
-1. In your application click File > Add Packages...
-
-2. Paste the url of the public repository in the search box on the top right `https://github.com/at-internet/piano-analytics-apple`
-
-3. Select piano-analytics-apple package
-
-4. Click Add Package
 
 <p align="right">(<a href="#top">back to top</a>)</p>
 
