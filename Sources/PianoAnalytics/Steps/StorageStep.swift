@@ -56,8 +56,10 @@ final class StorageStep: Step {
     /// so pending files, read again on every flush, are decrypted only once
     private final let storedCacheLock = NSLock()
     private final var storedCache: [String: BuiltModel] = [:]
+    /// Leftover temporary files are handled once, before the first read, when no write is in progress
+    private final var temporaryFilesRecovered = false
 
-    private init() {
+    init() {
     }
 
     // MARK: Constants
@@ -148,14 +150,14 @@ final class StorageStep: Step {
         _ = writeData(builtDataJSONStr, to: documentsDirectory.appendingPathComponent(makeFileName()), encryptionMode: encryptionMode)
     }
 
-    /// Writes aside under a name readData ignores, then renames: SendStep writes files back while flushes read them,
+    /// Writes aside under a hidden name readData ignores, then renames: SendStep writes files back while flushes read them,
     /// and the temporary file of an atomic write starts with the final name
     private final func writeData(_ builtDataJSONStr: String, to url: URL, encryptionMode: EncryptionMode) -> Bool {
         guard let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
             return false
         }
 
-        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
+        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent)
         do {
             try Data(encryptedData.utf8).write(to: temporaryURL)
             guard rename(temporaryURL.path, url.path) == 0 else {
@@ -182,6 +184,10 @@ final class StorageStep: Step {
         var storedData = [String: BuiltModel]()
 
         do {
+            if !temporaryFilesRecovered {
+                temporaryFilesRecovered = true
+                recoverTemporaryFiles(in: directory)
+            }
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter {
                     $0.lastPathComponent.starts(with: StorageStep.OfflineDataFilenamePrefix)
@@ -193,17 +199,9 @@ final class StorageStep: Step {
                     continue
                 }
                 /// the send queue may delete a file meanwhile
-                guard let content = try? String(contentsOf: f, encoding: .utf8),
-                      let data = Crypt.decrypt(data: content),
-                      let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) else {
-                    continue
+                if let model = decode(f) {
+                    storedData[key] = model
                 }
-                storedData[key] = BuiltModel(
-                    uri: map[StorageStep.UriField],
-                    body: map[StorageStep.BodyField],
-                    chunks: nil,
-                    mustBeSaved: false
-                )
             }
         } catch {
             print("PianoAnalytics: error on StorageStep.readData: \(error)")
@@ -212,6 +210,34 @@ final class StorageStep: Step {
         /// files deleted since the last read leave the cache
         storedCache = storedData
         return storedData
+    }
+
+    private final func decode(_ file: URL) -> BuiltModel? {
+        guard let content = try? String(contentsOf: file, encoding: .utf8),
+              let data = Crypt.decrypt(data: content),
+              let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) else {
+            return nil
+        }
+        return BuiltModel(
+            uri: map[StorageStep.UriField],
+            body: map[StorageStep.BodyField],
+            chunks: nil,
+            mustBeSaved: false
+        )
+    }
+
+    /// An app kill between writing a temporary file and renaming it leaves the temporary file:
+    /// a complete one is put back under its final name, an incomplete one is deleted
+    private final func recoverTemporaryFiles(in directory: URL) {
+        let temporaryPrefix = "." + StorageStep.OfflineDataFilenamePrefix
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(temporaryPrefix) {
+            let finalURL = directory.appendingPathComponent(String(file.lastPathComponent.dropFirst()))
+            if decode(file) != nil && !FileManager.default.fileExists(atPath: finalURL.path) && rename(file.path, finalURL.path) == 0 {
+                continue
+            }
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     // MARK: Step Implementation

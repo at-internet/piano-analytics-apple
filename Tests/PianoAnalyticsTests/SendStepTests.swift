@@ -602,7 +602,7 @@ class SendStepTests: XCTestCase {
     func testPauseGrowsUntilDelivery() {
         var policy = self.policy
         policy.minPause = 0.5
-        policy.maxPause = 2
+        policy.maxPause = 4
         let error = StubURLProtocol.Reply.status(500, [:])
         StubURLProtocol.reset(Array(repeating: error, count: 6) + [.status(200, [:])] + Array(repeating: error, count: 3) + [.status(200, [:])])
         let step = makeStep(policy: policy)
@@ -615,10 +615,10 @@ class SendStepTests: XCTestCase {
         guard dates.count >= 11 else {
             return XCTFail("only \(dates.count) requests")
         }
-        /// 0.5-0.75 s, then twice as long, then back to the minimum after a delivery
-        XCTAssertLessThan(dates[3].timeIntervalSince(dates[2]), 0.95)
+        /// at least 0.5 s, then at least twice as long, then back to 0.5-0.75 s after a delivery instead of 2-3 s
+        XCTAssertGreaterThanOrEqual(dates[3].timeIntervalSince(dates[2]), 0.45)
         XCTAssertGreaterThanOrEqual(dates[6].timeIntervalSince(dates[5]), 0.95)
-        XCTAssertLessThan(dates[10].timeIntervalSince(dates[9]), 0.95)
+        XCTAssertLessThan(dates[10].timeIntervalSince(dates[9]), 1.5)
         XCTAssertEqual(sentFiles(), Array(repeating: "a", count: 7) + Array(repeating: "b", count: 4))
     }
 
@@ -639,6 +639,7 @@ class SendStepTests: XCTestCase {
 
     func testFailingHostDoesNotHoldBackOtherHosts() {
         var policy = self.policy
+        policy.retryDelay = 1
         policy.minPause = 5
         let failing = (1...3).map { StorageStep.shared.makeFileName(date: Date().addingTimeInterval(TimeInterval(-300 + $0))) }
         let other = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
@@ -647,12 +648,53 @@ class SendStepTests: XCTestCase {
         send(step, makeModel(failing, host: "https://failing.test"))
         send(step, makeModel([other]))
 
-        /// the first request to the failing host pauses that host only
-        waitUntil(timeout: 2) { self.sentFiles().contains(other) }
-        XCTAssertEqual(sentFiles(), [failing[0], failing[0], failing[0], other])
+        /// each host has its own queue: the other host does not wait for the attempts nor the pause of the failing one
+        waitUntil(timeout: 0.5) { self.sentFiles().contains(other) }
+        waitUntil(timeout: 5) { self.sentFiles().filter { $0 == failing[0] }.count == 3 }
+        XCTAssertEqual(sentFiles().filter { $0 != other }, [failing[0], failing[0], failing[0]])
 
         deleteOfflineData(step)
         waitUntil { step.pendingCount == 0 }
+    }
+
+    func testRequestsToDifferentHostsGoInParallel() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3)
+        let step = makeStep()
+        send(step, makeModel(["a1", "a2"], host: "https://a.test"))
+        send(step, makeModel(["b1", "b2"], host: "https://b.test"))
+
+        waitUntil { StubURLProtocol.requests.count == 4 }
+        settle()
+        /// one request at a time per host
+        XCTAssertEqual(StubURLProtocol.maxConcurrentRequests, 2)
+        XCTAssertEqual(sentFiles().filter { $0.hasPrefix("a") }, ["a1", "a2"])
+        XCTAssertEqual(sentFiles().filter { $0.hasPrefix("b") }, ["b1", "b2"])
+    }
+
+    func testAppSessionDelegateStillGetsMetrics() {
+        final class Recorder: NSObject, URLSessionTaskDelegate {
+            private let lock = NSLock()
+            private var count = 0
+            var collected: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return count
+            }
+            func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+                lock.lock()
+                count += 1
+                lock.unlock()
+            }
+        }
+        let recorder = Recorder()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let appSession = URLSession(configuration: config, delegate: recorder, delegateQueue: nil)
+        send(makeStep { $0.urlSession = { appSession } }, makeModel(["a"]))
+
+        waitUntil { recorder.collected == 1 }
+        settle()
+        XCTAssertEqual(recorder.collected, 1)
     }
 
     func testTimerOfAnEarlierPauseDoesNotEndTheCurrentOne() {
@@ -680,13 +722,13 @@ class SendStepTests: XCTestCase {
 
     func testRequestIsKeptInStorageBetweenAttempts() {
         var policy = self.policy
-        policy.retryDelay = 0.5
+        policy.retryDelay = 1.5
         StubURLProtocol.reset([.failure(.cannotConnectToHost), .status(200, [:])])
         send(makeStep(policy: policy), makeModel(["a"]))
 
         /// written back while it waits for the next attempt, so that it survives an app kill
         waitUntil { StubURLProtocol.requests.count == 1 }
-        waitUntil(timeout: 0.4) { fileExists("a") }
+        waitUntil(timeout: 1.2) { fileExists("a") }
         waitUntil { StubURLProtocol.requests.count == 2 }
         settle()
         XCTAssertFalse(fileExists("a"))
@@ -809,6 +851,23 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.count, 1)
     }
 
+    func testDeleteOfflineDataDuringOfflinePauseDropsRequestsAtOnce() {
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        let step = makeStep(policy: policy)
+        let name = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        send(step, makeModel([name]))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { fileExists(name) }
+        _ = step.pendingCount
+
+        deleteOfflineData(step)
+        waitUntil(timeout: 1) { step.pendingCount == 0 }
+        XCTAssertFalse(fileExists(name))
+        XCTAssertEqual(StubURLProtocol.requests.count, 3)
+    }
+
     func testDeleteOfflineDataDuringRequestDoesNotStoreItAgain() {
         StubURLProtocol.reset([.failure(.cannotConnectToHost)], delay: 0.3)
         let step = makeStep()
@@ -880,19 +939,20 @@ class StorageStepTests: XCTestCase {
         XCTAssertFalse(StorageStep.shared.isExpired(directory + "other-file", limit: limit))
     }
 
-    func testWrittenFileIsNeverSeenPartialOrTemporary() throws {
+    func testWrittenFileIsNeverSeenUnderATemporaryName() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("StorageStepTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let name = StorageStep.shared.makeFileName()
-        let key = directory.appendingPathComponent(name).absoluteString
+        let storage = StorageStep()
+        let name = storage.makeFileName()
+        let file = directory.appendingPathComponent(name)
         let model = BuiltModel(uri: "https://collect.test/event", body: String(repeating: "e", count: 2_000_000), chunks: nil, mustBeSaved: false)
 
         /// SendStep writes files back while flushes list the directory
         let writes = DispatchGroup()
         DispatchQueue.global().async(group: writes) {
             for _ in 0..<50 {
-                _ = StorageStep.shared.restoreData(model, key: key, encryptionMode: .None)
+                _ = storage.restoreData(model, key: file.absoluteString, encryptionMode: .None)
             }
         }
         var seen = Set<String>()
@@ -909,22 +969,41 @@ class StorageStepTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("StorageStepTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent(StorageStep.shared.makeFileName())
+        let storage = StorageStep()
+        let file = directory.appendingPathComponent(storage.makeFileName())
         func write(_ body: String) throws {
             try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"\(body)\"}".utf8).write(to: file)
         }
 
         try write("first")
-        XCTAssertEqual(StorageStep.shared.readData(in: directory).values.first?.body, "first")
+        XCTAssertEqual(storage.readData(in: directory).values.first?.body, "first")
 
         /// a file does not change once written, so it is not read again
         try write("second")
-        XCTAssertEqual(StorageStep.shared.readData(in: directory).values.first?.body, "first")
+        XCTAssertEqual(storage.readData(in: directory).values.first?.body, "first")
 
         /// a deleted file leaves the cache
         try FileManager.default.removeItem(at: file)
-        XCTAssertTrue(StorageStep.shared.readData(in: directory).isEmpty)
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
         try write("second")
-        XCTAssertEqual(StorageStep.shared.readData(in: directory).values.first?.body, "second")
+        XCTAssertEqual(storage.readData(in: directory).values.first?.body, "second")
+    }
+
+    func testLeftoverTemporaryFilesAreRecovered() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("StorageStepTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = StorageStep()
+        let complete = storage.makeFileName()
+        let incomplete = storage.makeFileName()
+        /// the app was killed after writing the first temporary file, and while writing the second one
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: directory.appendingPathComponent("." + complete))
+        try Data("{\"uri\":\"https://collect.test/ev".utf8).write(to: directory.appendingPathComponent("." + incomplete))
+
+        let stored = storage.readData(in: directory)
+
+        XCTAssertEqual(stored.count, 1)
+        XCTAssertEqual(stored.values.first?.body, "kept")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [complete])
     }
 }

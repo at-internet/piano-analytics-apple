@@ -306,7 +306,7 @@ public final class ConfigurationBuilder {
     
     /// Set a new offline send interval
     ///
-    /// - Parameter offlineSendInterval: minimum time between the end of a request and the start of the next one, in milliseconds
+    /// - Parameter offlineSendInterval: minimum time between the end of a request and the start of the next one to the same host, in milliseconds
     /// - Returns: updated Builder instance.
     public final func withOfflineSendInterval(_ offlineSendInterval: Int) -> ConfigurationBuilder {
         return self.set(ConfigurationKey.OfflineSendInterval, value: offlineSendInterval)
