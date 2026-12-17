@@ -29,7 +29,7 @@ import Foundation
 /// The next request waits at least `offlineSendInterval` after the end of the previous one.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
-/// It is retried, or written back to storage, only when the server surely did not get it.
+/// It is sent again only when the server surely did not process it, and it stays in storage until then.
 final class SendStep: Step {
 
     /// Timing parameters of the send queue
@@ -50,9 +50,11 @@ final class SendStep: Step {
     enum Outcome: Equatable {
         /// Server accepted the events
         case delivered
-        /// Server surely did not get the events: safe to send them again
+        /// Server did not process the events, or never got them: safe to send them again
         case notDelivered(retryAfter: TimeInterval?)
-        /// Server rejected the events, or may have received them: never send them again
+        /// The device has no usable network: the request did not go out
+        case offline
+        /// Server rejected the events, or may have processed them: never send them again
         case dropped
     }
 
@@ -64,12 +66,41 @@ final class SendStep: Step {
         var attempt = 0
         /// The stored file is deleted, the request lives in memory only
         var claimed = false
+        /// Offline data was deleted: never send or store the request again
+        var discarded = false
 
         init(key: String, model: BuiltModel, userAgent: String, encryptionMode: EncryptionMode) {
             self.key = key
             self.model = model
             self.userAgent = userAgent
             self.encryptionMode = encryptionMode
+        }
+    }
+
+    /// Tells whether a request started going out, from the metrics URLSession delivers before the completion handler
+    private final class MetricsObserver: NSObject, URLSessionTaskDelegate {
+        private let lock = NSLock()
+        private var metrics: URLSessionTaskMetrics?
+        /// The delegate of an app session may expect the metrics of every task
+        private weak var sessionDelegate: URLSessionTaskDelegate?
+
+        init(sessionDelegate: URLSessionDelegate?) {
+            self.sessionDelegate = sessionDelegate as? URLSessionTaskDelegate
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            lock.lock()
+            self.metrics = metrics
+            lock.unlock()
+            sessionDelegate?.urlSession?(session, task: task, didFinishCollecting: metrics)
+        }
+
+        /// nil when the metrics do not tell, e.g. for a request loaded by a custom URLProtocol
+        var requestStarted: Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            let loads = metrics?.transactionMetrics.filter { $0.resourceFetchType == .networkLoad } ?? []
+            return loads.isEmpty ? nil : loads.contains { $0.requestStartDate != nil }
         }
     }
 
@@ -101,6 +132,10 @@ final class SendStep: Step {
     private final var queuedKeys = Set<String>()
     private final var busy = false
     private final var paused = false
+    /// The pause comes from the device being offline: the next flush ends it
+    private final var pauseEndsOnFlush = false
+    /// Identifies the current pause, so that the timer of an earlier one does not end it
+    private final var pauseID = 0
     private final var nextPause: TimeInterval
     /// Minimum idle time between two requests, from offlineSendInterval
     private final var interval: TimeInterval = 0
@@ -109,17 +144,20 @@ final class SendStep: Step {
 
     // MARK: Constants
 
-    /// Errors raised before the request reaches the server
-    private static let NotDeliveredErrors: Set<URLError.Code> = [
+    /// Errors raised before the request goes out; used when the metrics do not tell
+    private static let NotSentErrors: Set<URLError.Code> = [
         .notConnectedToInternet,
+        .internationalRoamingOff,
+        .callIsActive,
+        .dataNotAllowed,
         .cannotFindHost,
         .dnsLookupFailed,
-        .cannotConnectToHost,
-        .secureConnectionFailed,
-        .serverCertificateUntrusted,
-        .serverCertificateHasBadDate,
-        .serverCertificateNotYetValid,
-        .serverCertificateHasUnknownRoot,
+        .cannotConnectToHost
+    ]
+
+    /// Errors meaning the device has no usable network
+    private static let OfflineErrors: Set<URLError.Code> = [
+        .notConnectedToInternet,
         .internationalRoamingOff,
         .callIsActive,
         .dataNotAllowed
@@ -127,23 +165,39 @@ final class SendStep: Step {
 
     // MARK: Package methods
 
-    static func outcome(response: URLResponse?, error: Error?) -> Outcome {
+    static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?) -> Outcome {
         if let response = response as? HTTPURLResponse {
             switch response.statusCode {
             case 200...399:
                 return .delivered
-            case 408, 429, 503:
+            case 408, 429, 500...599:
                 return .notDelivered(retryAfter: retryAfter(response))
             default:
-                /// other 4xx fail the same way every time; after other 5xx the events may have been processed
+                /// other 4xx: the request itself is wrong and fails the same way every time
                 return .dropped
             }
         }
-        if let code = (error as? URLError)?.code, NotDeliveredErrors.contains(code) {
-            return .notDelivered(retryAfter: nil)
+
+        let code = (error as? URLError)?.code
+        let notSent: Bool
+        if let requestStarted = requestStarted {
+            notSent = !requestStarted
+        } else {
+            notSent = code.map { NotSentErrors.contains($0) } ?? false
         }
-        /// timeout, lost connection...: the server may have received the events
-        return .dropped
+        guard notSent else {
+            /// timeout, lost connection... after the request started going out: the server may have processed it
+            return .dropped
+        }
+        if let code = code, OfflineErrors.contains(code) {
+            return .offline
+        }
+        return .notDelivered(retryAfter: nil)
+    }
+
+    /// Number of requests waiting or being sent, for tests
+    var pendingCount: Int {
+        return sendStepWorkingQueue.sync { pending.count }
     }
 
     // MARK: Private methods
@@ -207,12 +261,20 @@ final class SendStep: Step {
 
         sendStepWorkingQueue.async {
             self.interval = max(interval, 0)
-            /// file names start with their creation date, so sorting keys keeps the chronological order
-            for (key, model) in stored.sorted(by: { $0.key < $1.key }) where !self.queuedKeys.contains(key) {
+            let added = stored.filter { !self.queuedKeys.contains($0.key) }
+            for key in StorageStep.shared.chronologicalOrder(Array(added.keys)) {
+                guard let model = added[key] else {
+                    continue
+                }
                 self.queuedKeys.insert(key)
                 self.pending.append(Request(key: key, model: model, userAgent: userAgent, encryptionMode: encryptionMode))
             }
-            self.processNext()
+            /// a flush comes from a new event or from the app: the network may be back
+            if self.paused && self.pauseEndsOnFlush {
+                self.resume()
+            } else {
+                self.processNext()
+            }
         }
     }
 
@@ -228,6 +290,10 @@ final class SendStep: Step {
     }
 
     private final func send(_ request: Request) {
+        guard !request.discarded else {
+            complete(request)
+            return
+        }
         if !request.claimed {
             /// the file is already gone when another flush sent it or offline data was deleted
             guard claim(request.key) else {
@@ -242,12 +308,15 @@ final class SendStep: Step {
         }
 
         request.attempt += 1
-        session.dataTask(with: urlRequest) { _, response, error in
-            let outcome = SendStep.outcome(response: response, error: error)
+        let observer = MetricsObserver(sessionDelegate: session.delegate)
+        let task = session.dataTask(with: urlRequest) { _, response, error in
+            let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted)
             self.sendStepWorkingQueue.async {
                 self.handle(outcome, of: request)
             }
-        }.resume()
+        }
+        task.delegate = observer
+        task.resume()
     }
 
     private final func claim(_ key: String) -> Bool {
@@ -264,6 +333,10 @@ final class SendStep: Step {
 
     private final func handle(_ outcome: Outcome, of request: Request) {
         lastRequestEnd = .now()
+        guard !request.discarded else {
+            complete(request)
+            return
+        }
         switch outcome {
         case .delivered:
             nextPause = policy.minPause
@@ -271,15 +344,27 @@ final class SendStep: Step {
         case .dropped:
             complete(request)
         case .notDelivered(let retryAfter):
-            let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), retryAfter ?? 0)
-            if request.attempt < policy.maxAttempts && delay <= policy.maxRetryDelay {
-                sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), interval)) {
-                    self.send(request)
-                }
-            } else {
-                restore(request)
-                pause(atLeast: retryAfter ?? 0)
+            retry(request, after: retryAfter ?? 0) {
+                self.pause(for: self.backoffPause(atLeast: retryAfter ?? 0), endsOnFlush: false)
             }
+        case .offline:
+            retry(request, after: 0) {
+                self.pause(for: self.policy.minPause, endsOnFlush: true)
+            }
+        }
+    }
+
+    /// Keeps the request in storage while it waits, then sends it again soon, or pauses the queue after the last attempt
+    private final func retry(_ request: Request, after minimum: TimeInterval, orPause pause: () -> Void) {
+        restore(request)
+        let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), minimum)
+        if request.attempt < policy.maxAttempts && delay <= policy.maxRetryDelay {
+            sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), interval)) {
+                self.send(request)
+            }
+        } else {
+            request.attempt = 0
+            pause()
         }
     }
 
@@ -290,21 +375,33 @@ final class SendStep: Step {
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place
     private final func restore(_ request: Request) {
-        request.attempt = 0
         if StorageStep.shared.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode) {
             request.claimed = false
         }
     }
 
-    private final func pause(atLeast minimum: TimeInterval) {
+    private final func backoffPause(atLeast minimum: TimeInterval) -> TimeInterval {
         let duration = min(jittered(max(nextPause, minimum)), policy.maxRetryAfter)
         nextPause = min(nextPause * 2, policy.maxPause)
+        return duration
+    }
+
+    private final func pause(for duration: TimeInterval, endsOnFlush: Bool) {
         paused = true
         busy = false
+        pauseEndsOnFlush = endsOnFlush
+        pauseID += 1
+        let id = pauseID
         sendStepWorkingQueue.asyncAfter(deadline: .now() + duration) {
-            self.paused = false
-            self.processNext()
+            if self.paused && self.pauseID == id {
+                self.resume()
+            }
         }
+    }
+
+    private final func resume() {
+        paused = false
+        processNext()
     }
 
     private final func complete(_ request: Request) {
@@ -323,5 +420,20 @@ final class SendStep: Step {
 
     func processSendEvents(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
         return processSendOfflineData(m: &m, p: p)
+    }
+
+    /// Runs after StorageStep deleted the offline files: drops the queued requests of deleted files
+    func processDeleteOfflineData(m: inout Model) {
+        let storage = StorageStep.shared
+        let limit = storage.expiryDate(remainingDays: m.storageDaysRemaining)
+        sendStepWorkingQueue.async {
+            for request in self.pending where storage.isExpired(request.key, limit: limit) {
+                request.discarded = true
+                /// the file was written back after StorageStep deleted the offline files
+                if !request.claimed, let url = URL(string: request.key) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
     }
 }

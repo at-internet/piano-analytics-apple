@@ -31,7 +31,17 @@ final class StorageStep: Step {
 
     static let shared: StorageStep = StorageStep()
 
-    private final let storageDateFormatter: DateFormatter = {
+    /// Date in offline file names, in UTC: "2026-12-17-09:41:00.123Z"
+    private final let fileDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS'Z'"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        return formatter
+    }()
+
+    /// Date in offline file names written by SDK versions up to 3.2, in local time
+    private final let legacyFileDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS"
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -41,6 +51,11 @@ final class StorageStep: Step {
     /// Distinguishes files created within the same millisecond
     private final let fileCounterLock = NSLock()
     private final var fileCounter = 0
+
+    /// Stored requests decoded by the last read, by file. A file does not change once written,
+    /// so pending files, read again on every flush, are decrypted only once
+    private final let storedCacheLock = NSLock()
+    private final var storedCache: [String: BuiltModel] = [:]
 
     private init() {
     }
@@ -59,15 +74,45 @@ final class StorageStep: Step {
         fileCounterLock.lock()
         defer { fileCounterLock.unlock() }
         fileCounter = (fileCounter + 1) % 1_000_000
-        return String(format: "%@%@%@%06d", StorageStep.OfflineDataFilenamePrefix, storageDateFormatter.string(from: date), String(StorageStep.FileCounterSeparator), fileCounter)
+        return String(format: "%@%@%@%06d", StorageStep.OfflineDataFilenamePrefix, fileDateFormatter.string(from: date), String(StorageStep.FileCounterSeparator), fileCounter)
     }
 
-    /// Creation date of a stored file, for both "<prefix><date>" and "<prefix><date>_<counter>" names
+    /// Creation date of a stored file, for both "<prefix><UTC date>Z_<counter>" names and legacy "<prefix><local date>" names
     final func fileDate(_ key: String) -> Date? {
         guard let endIndex = key.endIndex(of: StorageStep.OfflineDataFilenamePrefix) else {
             return nil
         }
-        return storageDateFormatter.date(from: String(key[endIndex...].prefix { $0 != StorageStep.FileCounterSeparator }))
+        let date = String(key[endIndex...].prefix { $0 != StorageStep.FileCounterSeparator })
+        return date.hasSuffix("Z") ? fileDateFormatter.date(from: date) : legacyFileDateFormatter.date(from: date)
+    }
+
+    /// Stored file keys from the oldest file to the newest, legacy and current names mixed
+    final func chronologicalOrder(_ keys: [String]) -> [String] {
+        return keys
+            .map { (key: $0, date: fileDate($0) ?? Date.distantPast) }
+            .sorted { $0.date != $1.date ? $0.date < $1.date : $0.key < $1.key }
+            .map { $0.key }
+    }
+
+    /// Files created before this date are deleted by deleteOfflineData
+    final func expiryDate(remainingDays: Int?) -> Date {
+        guard let remainingDays = remainingDays else {
+            return Date()
+        }
+        var dc = DateComponents()
+        dc.day = -remainingDays
+        return Calendar.current.date(byAdding: dc, to: Date()) ?? Date()
+    }
+
+    /// Whether deleteOfflineData removes a stored file; a file whose date can't be read is removed too
+    final func isExpired(_ key: String, limit: Date) -> Bool {
+        guard key.endIndex(of: StorageStep.OfflineDataFilenamePrefix) != nil else {
+            return false
+        }
+        guard let date = fileDate(key) else {
+            return true
+        }
+        return date < limit
     }
 
     /// Writes a request back to its file, when SendStep could not deliver it
@@ -118,74 +163,61 @@ final class StorageStep: Step {
     }
 
     private final func readData() -> [String: BuiltModel] {
-        let fileManager = FileManager.default
-        #if os(tvOS)
-        let url = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        #else
-        let url = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        #endif
+        guard let documentsDirectory = getDocumentsDirectory() else {
+            return [:]
+        }
+        return readData(in: documentsDirectory)
+    }
+
+    final func readData(in directory: URL) -> [String: BuiltModel] {
+        storedCacheLock.lock()
+        defer { storedCacheLock.unlock() }
         var storedData = [String: BuiltModel]()
 
         do {
-            let files = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter {
                     $0.lastPathComponent.starts(with: StorageStep.OfflineDataFilenamePrefix)
                 }
-                .sorted(by: {
-                    $0.lastPathComponent < $1.lastPathComponent
-                }
-            )
             for f in files {
-                /// the send queue may delete a file meanwhile
-                guard let content = try? String(contentsOf: f, encoding: .utf8) else {
+                let key = f.absoluteString
+                if let model = storedCache[key] {
+                    storedData[key] = model
                     continue
                 }
-                if let data = Crypt.decrypt(data: content) {
-                    if let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) {
-                        storedData[f.absoluteString] = BuiltModel(
-                            uri: map[StorageStep.UriField],
-                            body: map[StorageStep.BodyField],
-                            chunks: nil,
-                            mustBeSaved: false
-                        )
-                    }
+                /// the send queue may delete a file meanwhile
+                guard let content = try? String(contentsOf: f, encoding: .utf8),
+                      let data = Crypt.decrypt(data: content),
+                      let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) else {
+                    continue
                 }
+                storedData[key] = BuiltModel(
+                    uri: map[StorageStep.UriField],
+                    body: map[StorageStep.BodyField],
+                    chunks: nil,
+                    mustBeSaved: false
+                )
             }
         } catch {
             print("PianoAnalytics: error on StorageStep.readData: \(error)")
         }
 
+        /// files deleted since the last read leave the cache
+        storedCache = storedData
         return storedData
     }
 
     // MARK: Step Implementation
 
     func processDeleteOfflineData(m: inout Model) {
-        var storageRemainingDate: Date
-        if let storageDaysRemaining = m.storageDaysRemaining {
-            var dc = DateComponents()
-            dc.day = -storageDaysRemaining
-            storageRemainingDate = Calendar.current.date(byAdding: dc, to: Date()) ?? Date()
-        } else {
-            storageRemainingDate = Date()
-        }
-
-        let stored = readData()
-        for key in stored.keys {
+        let limit = expiryDate(remainingDays: m.storageDaysRemaining)
+        for key in readData().keys where isExpired(key, limit: limit) {
             do {
                 if let url = URL(string: key) {
-                    if url.absoluteString.endIndex(of: StorageStep.OfflineDataFilenamePrefix) != nil {
-                        if let fileDate = fileDate(url.absoluteString) {
-                            if fileDate < storageRemainingDate {
-                                try FileManager.default.removeItem(at: url)
-                            }
-                        } else {
-                            try FileManager.default.removeItem(at: url)
-                        }
-                    }
+                    try FileManager.default.removeItem(at: url)
                 }
             } catch {
-                print("PianoAnalytics: error on SendStep.processDeleteOfflineData: \(error)")
+                print("PianoAnalytics: error on StorageStep.processDeleteOfflineData: \(error)")
             }
         }
     }
