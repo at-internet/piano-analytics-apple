@@ -38,14 +38,48 @@ final class StorageStep: Step {
         return formatter
     }()
 
+    /// Distinguishes files created within the same millisecond
+    private final let fileCounterLock = NSLock()
+    private final var fileCounter = 0
+
     private init() {
     }
 
     // MARK: Constants
 
     private static let OfflineDataFilenamePrefix = "PianoAnalytics-Offline-File_"
+    private static let FileCounterSeparator: Character = "_"
     private static let UriField = "uri"
     private static let BodyField = "body"
+
+    // MARK: Package methods
+
+    /// Offline file name: creation date first, so that names sort chronologically, then a counter, so that names are unique
+    final func makeFileName(date: Date = Date()) -> String {
+        fileCounterLock.lock()
+        defer { fileCounterLock.unlock() }
+        fileCounter = (fileCounter + 1) % 1_000_000
+        return String(format: "%@%@%@%06d", StorageStep.OfflineDataFilenamePrefix, storageDateFormatter.string(from: date), String(StorageStep.FileCounterSeparator), fileCounter)
+    }
+
+    /// Creation date of a stored file, for both "<prefix><date>" and "<prefix><date>_<counter>" names
+    final func fileDate(_ key: String) -> Date? {
+        guard let endIndex = key.endIndex(of: StorageStep.OfflineDataFilenamePrefix) else {
+            return nil
+        }
+        return storageDateFormatter.date(from: String(key[endIndex...].prefix { $0 != StorageStep.FileCounterSeparator }))
+    }
+
+    /// Writes a request back to its file, when SendStep could not deliver it
+    final func restoreData(_ builtModel: BuiltModel, key: String, encryptionMode: EncryptionMode) -> Bool {
+        guard let url = URL(string: key),
+              let uri = builtModel.uri,
+              let body = builtModel.body,
+              let jsonData = PianoAnalyticsUtils.toJSONData([StorageStep.UriField: uri, StorageStep.BodyField: body]) else {
+            return false
+        }
+        return writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: encryptionMode)
+    }
 
     // MARK: Private methods
 
@@ -63,16 +97,23 @@ final class StorageStep: Step {
     }
 
     private final func storeData(_ builtDataJSONStr: String, encryptionMode: EncryptionMode) {
-
-        guard let documentsDirectory = self.getDocumentsDirectory(),
-              let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
+        guard let documentsDirectory = self.getDocumentsDirectory() else {
             return
+        }
+        _ = writeData(builtDataJSONStr, to: documentsDirectory.appendingPathComponent(makeFileName()), encryptionMode: encryptionMode)
+    }
+
+    private final func writeData(_ builtDataJSONStr: String, to url: URL, encryptionMode: EncryptionMode) -> Bool {
+        guard let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
+            return false
         }
 
         do {
-            try encryptedData.write(to: documentsDirectory.appendingPathComponent(String(format: "%@%@", StorageStep.OfflineDataFilenamePrefix, self.storageDateFormatter.string(from: Date()))), atomically: true, encoding: .utf8)
+            try encryptedData.write(to: url, atomically: true, encoding: .utf8)
+            return true
         } catch {
-            print("PianoAnalytics: error on StorageStep.storeData: \(error)")
+            print("PianoAnalytics: error on StorageStep.writeData: \(error)")
+            return false
         }
     }
 
@@ -95,7 +136,10 @@ final class StorageStep: Step {
                 }
             )
             for f in files {
-                let content = try String(contentsOf: f)
+                /// the send queue may delete a file meanwhile
+                guard let content = try? String(contentsOf: f, encoding: .utf8) else {
+                    continue
+                }
                 if let data = Crypt.decrypt(data: content) {
                     if let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) {
                         storedData[f.absoluteString] = BuiltModel(
@@ -130,8 +174,8 @@ final class StorageStep: Step {
         for key in stored.keys {
             do {
                 if let url = URL(string: key) {
-                    if let endIndex = url.absoluteString.endIndex(of: StorageStep.OfflineDataFilenamePrefix) {
-                        if let fileDate = storageDateFormatter.date(from: String(url.absoluteString[endIndex...])) {
+                    if url.absoluteString.endIndex(of: StorageStep.OfflineDataFilenamePrefix) != nil {
+                        if let fileDate = fileDate(url.absoluteString) {
                             if fileDate < storageRemainingDate {
                                 try FileManager.default.removeItem(at: url)
                             }
