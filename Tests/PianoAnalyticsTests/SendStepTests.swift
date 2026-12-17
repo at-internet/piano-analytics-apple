@@ -38,6 +38,7 @@ final class StubURLProtocol: URLProtocol {
     struct Record {
         let url: URL
         let timeout: TimeInterval
+        let headers: [String: String]
         let date: Date
     }
 
@@ -45,15 +46,18 @@ final class StubURLProtocol: URLProtocol {
     private static var replies: [Reply] = []
     private static var records: [Record] = []
     private static var delay: TimeInterval = 0
+    private static var failing = Set<String>()
     private static var loading = 0
     private static var maxLoading = 0
 
-    /// Replies are used in order, the last one repeats; each one comes after the delay
-    static func reset(_ replies: [Reply], delay: TimeInterval = 0) {
+    /// Replies are used in order, the last one repeats; each one comes after the delay.
+    /// Requests for the failing files always get a 500
+    static func reset(_ replies: [Reply], delay: TimeInterval = 0, failing: Set<String> = []) {
         lock.lock()
         defer { lock.unlock() }
         self.replies = replies
         self.delay = delay
+        self.failing = failing
         records = []
         loading = 0
         maxLoading = 0
@@ -75,9 +79,13 @@ final class StubURLProtocol: URLProtocol {
     private static func start(_ request: URLRequest) -> (Reply, TimeInterval) {
         lock.lock()
         defer { lock.unlock() }
-        records.append(Record(url: request.url!, timeout: request.timeoutInterval, date: Date()))
+        records.append(Record(url: request.url!, timeout: request.timeoutInterval, headers: request.allHTTPHeaderFields ?? [:], date: Date()))
         loading += 1
         maxLoading = max(maxLoading, loading)
+        if let file = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "file" })?.value,
+           failing.contains(file) {
+            return (.status(500, [:]), delay)
+        }
         return (replies.count > 1 ? replies.removeFirst() : replies[0], delay)
     }
 
@@ -127,31 +135,50 @@ final class StubURLProtocol: URLProtocol {
     }
 }
 
-/// Reads the start of each request on localhost, then closes the connection without answering
-final class ClosingServer {
+/// TCP server on localhost that never answers
+final class LocalServer {
+
+    enum Behavior {
+        /// Reads the start of the request, then closes the connection
+        case closeAfterReading
+        /// Keeps the connection open and silent, so that a TLS handshake never completes
+        case silent
+    }
 
     private let listener: NWListener
     private let lock = NSLock()
+    private var connections: [NWConnection] = []
     private var received = 0
 
-    init() throws {
+    init(_ behavior: Behavior) throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
         listener.newConnectionHandler = { [weak self] connection in
-            connection.start(queue: .global())
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
-                if data != nil {
-                    self?.didReceive()
-                }
-                connection.cancel()
-            }
+            self?.accept(connection, behavior)
         }
         listener.start(queue: .global())
     }
 
     deinit {
         listener.cancel()
+        connections.forEach { $0.cancel() }
+    }
+
+    private func accept(_ connection: NWConnection, _ behavior: Behavior) {
+        lock.lock()
+        connections.append(connection)
+        lock.unlock()
+        connection.start(queue: .global())
+        guard case .closeAfterReading = behavior else {
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+            if data != nil {
+                self.didReceive()
+            }
+            connection.cancel()
+        }
     }
 
     /// Set once the server listens
@@ -166,6 +193,12 @@ final class ClosingServer {
         lock.lock()
         defer { lock.unlock() }
         return received
+    }
+
+    var connectionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return connections.count
     }
 
     private func didReceive() {
@@ -202,11 +235,14 @@ class SendStepTests: XCTestCase {
 
     // MARK: Helpers
 
-    /// A step whose requests are answered by StubURLProtocol, unless `stub` is false
+    /// A step whose requests are answered by StubURLProtocol, or by the network when `stub` is false
     private func makeStep(policy: SendStep.Policy? = nil, stub: Bool = true, _ customize: ((inout PA.ExtendedConfiguration) -> Void)? = nil) -> SendStep {
         var ec = PA.ExtendedConfiguration()
         if stub {
             ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
+        } else {
+            /// a system proxy would answer instead of the local server
+            ec.configureURLSession = { $0.connectionProxyDictionary = [:] }
         }
         customize?(&ec)
         return SendStep(ec: ec, policy: policy ?? self.policy)
@@ -348,10 +384,33 @@ class SendStepTests: XCTestCase {
 
     func testOneRequestAtATime() {
         StubURLProtocol.reset([.status(200, [:])], delay: 0.1)
-        send(makeStep(), makeModel(["a", "b", "c"]))
+        let step = makeStep()
+        send(step, makeModel(["a", "b", "c"]))
+        /// a new flush while "a" is being sent must not start another request
+        send(step, makeModel(["d"]))
 
-        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { StubURLProtocol.requests.count == 4 }
+        settle()
         XCTAssertEqual(StubURLProtocol.maxConcurrentRequests, 1)
+        XCTAssertEqual(sentFiles(), ["a", "b", "c", "d"])
+    }
+
+    func testHTTPProviderAndUserAgentAreSent() throws {
+        struct Provider: CustomHTTPProvider {
+            let headers = ["X-Test": "header"]
+            let query = ["test": "query"]
+        }
+        let step = makeStep { $0.httpProvider = Provider() }
+        let model = makeModel(["a"])
+        model.configuration.set(ConfigurationKey.CustomUserAgent, value: "TestAgent")
+        send(step, model)
+
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        let request = try XCTUnwrap(StubURLProtocol.requests.first)
+        XCTAssertEqual(request.headers["X-Test"], "header")
+        XCTAssertEqual(request.headers["User-Agent"], "TestAgent")
+        let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(query, [URLQueryItem(name: "file", value: "a"), URLQueryItem(name: "test", value: "query")])
     }
 
     func testRequestsAreSpacedByOfflineSendInterval() {
@@ -364,8 +423,9 @@ class SendStepTests: XCTestCase {
         send(step, makeModel(["d"], intervalMs: 200))
         send(step, makeModel(["e"], intervalMs: 200))
 
+        /// after its attempts "a" moves to the end of the queue
         waitUntil { StubURLProtocol.requests.count == 8 }
-        XCTAssertEqual(sentFiles(), ["a", "a", "a", "a", "b", "c", "d", "e"])
+        XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "c", "a", "d", "e"])
         let dates = StubURLProtocol.requests.map(\.date)
         for i in 1..<dates.count {
             XCTAssertGreaterThanOrEqual(dates[i].timeIntervalSince(dates[i - 1]), 0.19, "gap before request \(i)")
@@ -464,7 +524,7 @@ class SendStepTests: XCTestCase {
 
     func testRequestThatStartedGoingOutIsNotRetried() throws {
         /// the server reads the request and closes the connection: the events may have been processed
-        let server = try ClosingServer()
+        let server = try LocalServer(.closeAfterReading)
         waitUntil { server.port != nil }
         let port = try XCTUnwrap(server.port)
         let step = makeStep(stub: false)
@@ -475,6 +535,28 @@ class SendStepTests: XCTestCase {
         settle()
         XCTAssertEqual(server.requests, 1)
         XCTAssertFalse(fileExists("a"))
+    }
+
+    func testRequestThatDidNotGoOutIsRetried() throws {
+        /// the TLS handshake never completes: the request times out before any of it goes out
+        let server = try LocalServer(.silent)
+        waitUntil { server.port != nil }
+        let port = try XCTUnwrap(server.port)
+        let step = makeStep(stub: false) { ec in
+            ec.configureURLSession = {
+                $0.connectionProxyDictionary = [:]
+                $0.timeoutIntervalForRequest = 0.5
+            }
+        }
+        let name = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        send(step, makeModel([name], host: "https://127.0.0.1:\(port)"))
+
+        /// all attempts are made, and the request stays stored
+        waitUntil { server.connectionCount >= 3 }
+        waitUntil { fileExists(name) }
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testServerErrorIsRetried() {
@@ -494,6 +576,74 @@ class SendStepTests: XCTestCase {
         waitUntil { StubURLProtocol.requests.count == 2 }
         let requests = StubURLProtocol.requests
         XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 0.9)
+    }
+
+    func testLongRetryAfterPausesTheQueue() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        StubURLProtocol.reset([.status(503, ["Retry-After": "1"]), .status(200, [:])])
+        send(makeStep(policy: policy), makeModel(["a", "b"]))
+
+        /// longer than maxRetryDelay: "a" does not wait in place, the queue pauses and "b" goes first after it
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        let requests = StubURLProtocol.requests
+        XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 0.9)
+        XCTAssertEqual(sentFiles(), ["a", "b", "a"])
+    }
+
+    func testPauseGrowsUntilDelivery() {
+        var policy = self.policy
+        policy.minPause = 0.2
+        policy.maxPause = 0.8
+        let error = StubURLProtocol.Reply.status(500, [:])
+        StubURLProtocol.reset(Array(repeating: error, count: 6) + [.status(200, [:])] + Array(repeating: error, count: 3) + [.status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"]))
+        waitUntil { StubURLProtocol.requests.count == 7 }
+        send(step, makeModel(["b"]))
+        waitUntil { StubURLProtocol.requests.count == 11 }
+
+        let dates = StubURLProtocol.requests.map(\.date)
+        /// 0.2-0.3 s, then twice as long, then back to the minimum after a delivery
+        XCTAssertLessThan(dates[3].timeIntervalSince(dates[2]), 0.38)
+        XCTAssertGreaterThanOrEqual(dates[6].timeIntervalSince(dates[5]), 0.38)
+        XCTAssertLessThan(dates[10].timeIntervalSince(dates[9]), 0.38)
+        XCTAssertEqual(sentFiles(), Array(repeating: "a", count: 7) + Array(repeating: "b", count: 4))
+    }
+
+    func testRequestThatKeepsFailingDoesNotBlockTheOthers() {
+        let failing = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-120))
+        let other = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        StubURLProtocol.reset([.status(200, [:])], failing: [failing])
+        let step = makeStep()
+        send(step, makeModel([failing, other]))
+
+        /// after its attempts the failing request moves to the end of the queue
+        waitUntil { self.sentFiles().contains(other) }
+        XCTAssertEqual(Array(sentFiles().prefix(4)), [failing, failing, failing, other])
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testTimerOfAnEarlierPauseDoesNotEndTheCurrentOne() {
+        var policy = self.policy
+        policy.minPause = 1
+        let offline = StubURLProtocol.Reply.failure(.notConnectedToInternet)
+        StubURLProtocol.reset(Array(repeating: offline, count: 6) + [.status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"]))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        Thread.sleep(forTimeInterval: 0.5)
+
+        /// the flush ends the first pause early, "a" fails again and a second pause begins
+        send(step, makeModel(["b"]))
+        waitUntil { StubURLProtocol.requests.count == 8 }
+
+        /// the timer of the first pause fires during the second one and must not end it
+        let requests = StubURLProtocol.requests
+        XCTAssertGreaterThanOrEqual(requests[6].date.timeIntervalSince(requests[5].date), 0.9)
+        XCTAssertEqual(sentFiles(), Array(repeating: "a", count: 7) + ["b"])
     }
 
     func testRequestIsKeptInStorageBetweenAttempts() {
@@ -517,7 +667,7 @@ class SendStepTests: XCTestCase {
         let step = makeStep(policy: policy)
         send(step, makeModel(["a", "b"]))
 
-        /// after the last attempt the request stays stored and the queue pauses
+        /// after the last attempt the request stays stored, moves to the end of the queue, and the queue pauses
         waitUntil { StubURLProtocol.requests.count == 3 }
         waitUntil { fileExists("a") }
         let restored = try XCTUnwrap(PianoAnalyticsUtils.fromJSONData(Data(contentsOf: fileURL("a"))))
@@ -528,7 +678,7 @@ class SendStepTests: XCTestCase {
         waitUntil { StubURLProtocol.requests.count == 5 }
         let requests = StubURLProtocol.requests
         XCTAssertGreaterThanOrEqual(requests[3].date.timeIntervalSince(requests[2].date), policy.minPause * 0.9)
-        XCTAssertEqual(sentFiles(), ["a", "a", "a", "a", "b"])
+        XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "a"])
         XCTAssertFalse(fileExists("a"))
         XCTAssertFalse(fileExists("b"))
     }
@@ -603,6 +753,25 @@ class SendStepTests: XCTestCase {
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(StubURLProtocol.requests.count, 3)
         XCTAssertFalse(fileExists(name))
+    }
+
+    func testDeletedRequestKeptInMemoryIsNotSentAgain() throws {
+        var policy = self.policy
+        policy.retryDelay = 0.5
+        StubURLProtocol.reset([.failure(.cannotConnectToHost)], delay: 0.2)
+        let step = makeStep(policy: policy)
+        let name = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        send(step, makeModel([name]))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+
+        /// the request can't be written back, so it waits for its next attempt in memory only
+        try FileManager.default.removeItem(at: directory)
+        Thread.sleep(forTimeInterval: 0.3)
+        deleteOfflineData(step)
+
+        waitUntil { step.pendingCount == 0 }
+        settle()
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
     }
 
     func testDeleteOfflineDataDuringRequestDoesNotStoreItAgain() {

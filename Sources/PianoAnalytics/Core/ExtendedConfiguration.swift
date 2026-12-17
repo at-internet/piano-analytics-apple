@@ -33,12 +33,13 @@ extension PA {
         /// Create custom URLSession
         ///
         /// Called once, before the first request. The SDK sends all requests through the returned session and never invalidates it.
+        /// The session must stay valid for the lifetime of the app: creating a request on an invalidated session raises an exception.
         /// When set, `configureURLSession` is not used.
         public var urlSession: (() -> URLSession)? = nil
 
         /// Configure URL session
         ///
-        /// Called once, with a configuration that has a 30 s request timeout and a 60 s resource timeout.
+        /// Called once, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
         public var configureURLSession: ((URLSessionConfiguration) -> Void)? = nil
         
         /// Configure HTTP provider

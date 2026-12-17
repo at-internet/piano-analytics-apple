@@ -26,7 +26,8 @@
 import Foundation
 
 /// Sends stored requests one at a time, in storage order, over a single long lived URLSession.
-/// The next request waits at least `offlineSendInterval` after the end of the previous one.
+/// The next request waits at least `offlineSendInterval` after the end of the previous one,
+/// and a request the server or the network keeps failing moves to the end of the queue.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
 /// It is sent again only when the server surely did not process it, and it stays in storage until then.
@@ -35,7 +36,7 @@ final class SendStep: Step {
     /// Timing parameters of the send queue
     struct Policy {
         var requestTimeout: TimeInterval = 30
-        var resourceTimeout: TimeInterval = 60
+        var resourceTimeout: TimeInterval = 120
         var maxAttempts = 3
         /// Minimum delay before the second attempt, doubled for each next one
         var retryDelay: TimeInterval = 1
@@ -345,6 +346,8 @@ final class SendStep: Step {
             complete(request)
         case .notDelivered(let retryAfter):
             retry(request, after: retryAfter ?? 0) {
+                /// a request the server or the network keeps failing must not hold back the ones behind it
+                self.moveToEnd(request)
                 self.pause(for: self.backoffPause(atLeast: retryAfter ?? 0), endsOnFlush: false)
             }
         case .offline:
@@ -366,6 +369,11 @@ final class SendStep: Step {
             request.attempt = 0
             pause()
         }
+    }
+
+    private final func moveToEnd(_ request: Request) {
+        pending.removeAll { $0 === request }
+        pending.append(request)
     }
 
     /// Up to 50% longer, so that clients failed by the same outage do not come back in sync
