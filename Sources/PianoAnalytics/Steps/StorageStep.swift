@@ -148,15 +148,22 @@ final class StorageStep: Step {
         _ = writeData(builtDataJSONStr, to: documentsDirectory.appendingPathComponent(makeFileName()), encryptionMode: encryptionMode)
     }
 
+    /// Writes aside under a name readData ignores, then renames: SendStep writes files back while flushes read them,
+    /// and the temporary file of an atomic write starts with the final name
     private final func writeData(_ builtDataJSONStr: String, to url: URL, encryptionMode: EncryptionMode) -> Bool {
         guard let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
             return false
         }
 
+        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
         do {
-            try encryptedData.write(to: url, atomically: true, encoding: .utf8)
+            try Data(encryptedData.utf8).write(to: temporaryURL)
+            guard rename(temporaryURL.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             return true
         } catch {
+            try? FileManager.default.removeItem(at: temporaryURL)
             print("PianoAnalytics: error on StorageStep.writeData: \(error)")
             return false
         }

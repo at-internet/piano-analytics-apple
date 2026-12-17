@@ -26,8 +26,9 @@
 import Foundation
 
 /// Sends stored requests one at a time, in storage order, over a single long lived URLSession.
-/// The next request waits at least `offlineSendInterval` after the end of the previous one,
-/// and a request the server or the network keeps failing moves to the end of the queue.
+/// The next request waits at least `offlineSendInterval` after the end of the previous one.
+/// A request the server or the network keeps failing moves to the end of the queue,
+/// and the requests to its host wait for a while, without holding back the requests to other hosts.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
 /// It is sent again only when the server surely did not process it, and it stays in storage until then.
@@ -40,9 +41,10 @@ final class SendStep: Step {
         var maxAttempts = 3
         /// Minimum delay before the second attempt, doubled for each next one
         var retryDelay: TimeInterval = 1
-        /// A longer delay (from Retry-After) pauses the queue instead
+        /// A longer delay (from Retry-After) pauses the host instead
         var maxRetryDelay: TimeInterval = 10
-        /// Minimum pause of the queue after the last failed attempt, doubled after each failed pause
+        /// Minimum pause of a host after the last failed attempt of a request, doubled until a request to it is delivered;
+        /// also the pause of the queue while the device is offline
         var minPause: TimeInterval = 30
         var maxPause: TimeInterval = 600
         var maxRetryAfter: TimeInterval = 3600
@@ -62,6 +64,7 @@ final class SendStep: Step {
     private final class Request {
         let key: String
         let model: BuiltModel
+        let host: String
         let userAgent: String
         let encryptionMode: EncryptionMode
         var attempt = 0
@@ -73,9 +76,17 @@ final class SendStep: Step {
         init(key: String, model: BuiltModel, userAgent: String, encryptionMode: EncryptionMode) {
             self.key = key
             self.model = model
+            self.host = model.uri.flatMap { URLComponents(string: $0) }.map { "\($0.host ?? ""):\($0.port.map(String.init) ?? "")" } ?? ""
             self.userAgent = userAgent
             self.encryptionMode = encryptionMode
         }
+    }
+
+    /// Requests to a host the server or the network keeps failing wait until then
+    private struct HostPause {
+        let until: DispatchTime
+        /// Pause after the next failure
+        let next: TimeInterval
     }
 
     /// Tells whether a request started going out, from the metrics URLSession delivers before the completion handler
@@ -122,7 +133,6 @@ final class SendStep: Step {
     init(ec: PA.ExtendedConfiguration, policy: Policy = Policy()) {
         extendedConfiguration = ec
         self.policy = policy
-        nextPause = policy.minPause
     }
 
     // MARK: Queue state, accessed on sendStepWorkingQueue only
@@ -132,12 +142,14 @@ final class SendStep: Step {
     private final var pending: [Request] = []
     private final var queuedKeys = Set<String>()
     private final var busy = false
-    private final var paused = false
-    /// The pause comes from the device being offline: the next flush ends it
-    private final var pauseEndsOnFlush = false
-    /// Identifies the current pause, so that the timer of an earlier one does not end it
-    private final var pauseID = 0
-    private final var nextPause: TimeInterval
+    /// Paused hosts, by "host:port"; a host stays until a request to it is delivered, so that its pause keeps growing
+    private final var hostPauses: [String: HostPause] = [:]
+    /// Identifies the latest wake-up timer, set when every pending request waits for its host
+    private final var wakeID = 0
+    /// The device is offline: the queue pauses until the next flush, or for a while
+    private final var offline = false
+    /// Identifies the current offline pause, so that the timer of an earlier one does not end it
+    private final var offlineID = 0
     /// Minimum idle time between two requests, from offlineSendInterval
     private final var interval: TimeInterval = 0
     /// End of the last request that went out
@@ -271,8 +283,8 @@ final class SendStep: Step {
                 self.pending.append(Request(key: key, model: model, userAgent: userAgent, encryptionMode: encryptionMode))
             }
             /// a flush comes from a new event or from the app: the network may be back
-            if self.paused && self.pauseEndsOnFlush {
-                self.resume()
+            if self.offline {
+                self.endOfflinePause()
             } else {
                 self.processNext()
             }
@@ -280,13 +292,33 @@ final class SendStep: Step {
     }
 
     private final func processNext() {
-        guard !busy, !paused, let request = pending.first else {
+        guard !busy, !offline else {
+            return
+        }
+        let now = DispatchTime.now()
+        /// a discarded request completes without going out, so its host does not matter
+        guard let request = pending.first(where: { $0.discarded || (hostPauses[$0.host]?.until ?? now) <= now }) else {
+            wakeWhenAHostIsReady()
             return
         }
         busy = true
         /// a deadline in the past runs at once
         sendStepWorkingQueue.asyncAfter(deadline: lastRequestEnd.map { $0 + interval } ?? .now()) {
             self.send(request)
+        }
+    }
+
+    /// Every pending request waits for its host: look again when the first pause ends
+    private final func wakeWhenAHostIsReady() {
+        guard let until = pending.compactMap({ hostPauses[$0.host]?.until }).min() else {
+            return
+        }
+        wakeID += 1
+        let id = wakeID
+        sendStepWorkingQueue.asyncAfter(deadline: until) {
+            if self.wakeID == id {
+                self.processNext()
+            }
         }
     }
 
@@ -340,24 +372,26 @@ final class SendStep: Step {
         }
         switch outcome {
         case .delivered:
-            nextPause = policy.minPause
+            hostPauses[request.host] = nil
             complete(request)
         case .dropped:
             complete(request)
         case .notDelivered(let retryAfter):
             retry(request, after: retryAfter ?? 0) {
-                /// a request the server or the network keeps failing must not hold back the ones behind it
+                /// the request must not hold back the ones behind it, nor the requests to other hosts
                 self.moveToEnd(request)
-                self.pause(for: self.backoffPause(atLeast: retryAfter ?? 0), endsOnFlush: false)
+                self.pause(request.host, atLeast: retryAfter ?? 0)
+                self.busy = false
+                self.processNext()
             }
         case .offline:
             retry(request, after: 0) {
-                self.pause(for: self.policy.minPause, endsOnFlush: true)
+                self.pauseWhileOffline()
             }
         }
     }
 
-    /// Keeps the request in storage while it waits, then sends it again soon, or pauses the queue after the last attempt
+    /// Keeps the request in storage while it waits, then sends it again soon, or gives up for now after the last attempt
     private final func retry(_ request: Request, after minimum: TimeInterval, orPause pause: () -> Void) {
         restore(request)
         let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), minimum)
@@ -388,27 +422,26 @@ final class SendStep: Step {
         }
     }
 
-    private final func backoffPause(atLeast minimum: TimeInterval) -> TimeInterval {
-        let duration = min(jittered(max(nextPause, minimum)), policy.maxRetryAfter)
-        nextPause = min(nextPause * 2, policy.maxPause)
-        return duration
+    private final func pause(_ host: String, atLeast minimum: TimeInterval) {
+        let pause = hostPauses[host]?.next ?? policy.minPause
+        let duration = min(jittered(max(pause, minimum)), policy.maxRetryAfter)
+        hostPauses[host] = HostPause(until: .now() + duration, next: min(pause * 2, policy.maxPause))
     }
 
-    private final func pause(for duration: TimeInterval, endsOnFlush: Bool) {
-        paused = true
+    private final func pauseWhileOffline() {
+        offline = true
         busy = false
-        pauseEndsOnFlush = endsOnFlush
-        pauseID += 1
-        let id = pauseID
-        sendStepWorkingQueue.asyncAfter(deadline: .now() + duration) {
-            if self.paused && self.pauseID == id {
-                self.resume()
+        offlineID += 1
+        let id = offlineID
+        sendStepWorkingQueue.asyncAfter(deadline: .now() + policy.minPause) {
+            if self.offline && self.offlineID == id {
+                self.endOfflinePause()
             }
         }
     }
 
-    private final func resume() {
-        paused = false
+    private final func endOfflinePause() {
+        offline = false
         processNext()
     }
 
@@ -442,6 +475,8 @@ final class SendStep: Step {
                     try? FileManager.default.removeItem(at: url)
                 }
             }
+            /// discarded requests waiting for their host complete now
+            self.processNext()
         }
     }
 }
