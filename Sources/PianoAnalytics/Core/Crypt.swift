@@ -42,116 +42,78 @@ final class Crypt {
 
     // MARK: Package methods
 
+    /// Without a usable key, e.g. while the keychain is locked or when a macOS app lacks the keychain entitlement,
+    /// `ifCompatible` keeps the data as is and `force` gives nothing to store
     static func encrypt(data: String, encryptionMode: EncryptionMode) -> String? {
         if encryptionMode == EncryptionMode.None {
             return data
         }
 
         #if canImport(CryptoKit)
-        #if os(iOS)
-        if #available(iOS 13.0, *) {
-            return encryption(data: data)
+        if let key = getKey(), let sealedData = try? AES.GCM.seal(Data(data.utf8), using: key).combined {
+            return sealedData.base64EncodedString()
         }
-        #elseif os(watchOS)
-        if #available(watchOS 6.0, *) {
-            return encryption(data: data)
-        }
-        #elseif os(tvOS)
-        if #available(tvOS 13.0, *) {
-            return encryption(data: data)
-        }
-        #endif
         #endif
 
         /// if force, we don't use original data
         return encryptionMode == EncryptionMode.IfCompatible ? data : nil
     }
 
+    /// Data stored unencrypted comes back as is; nil when encrypted data can't be decrypted now
     static func decrypt(data: String) -> String? {
         #if canImport(CryptoKit)
-        #if os(iOS)
-        if #available(iOS 13.0, *) {
-            return decryption(data: data)
+        guard let decoded = Data(base64Encoded: data),
+              let sealedBox = try? AES.GCM.SealedBox(combined: decoded) else {
+            return data
         }
-        #elseif os(watchOS)
-        if #available(watchOS 6.0, *) {
-            return decryption(data: data)
+        guard let key = getKey(), let decrypted = try? AES.GCM.open(sealedBox, using: key) else {
+            return nil
         }
-        #elseif os(tvOS)
-        if #available(tvOS 13.0, *) {
-            return decryption(data: data)
-        }
-        #endif
-        #endif
-
+        return String(data: decrypted, encoding: .utf8)
+        #else
         return data
+        #endif
     }
 
     // MARK: Private methods
 
     #if canImport(CryptoKit)
-    @available(iOS 13.0, *)
-    @available(tvOS 13.0, *)
-    @available(watchOS 6, *)
-    @available(macOS 10.15, *)
-    private static func encryption(data: String) -> String? {
-
-        guard let key = getKey() else { return nil }
-
-        guard let sealData = try? AES.GCM.seal(data.data(using: .utf8)!, using: key).combined else { return nil }
-
-        return sealData.base64EncodedString()
-    }
-    #endif
-
-    #if canImport(CryptoKit)
-    @available(iOS 13.0, *)
-    @available(tvOS 13.0, *)
-    @available(watchOS 6, *)
-    @available(macOS 10.15, *)
-    private static func decryption(data: String) -> String? {
-
-        guard let decoded = Data(base64Encoded: data) else { return data }
-
-        do {
-            guard let sealedBoxRestored = try? AES.GCM.SealedBox(combined: decoded) else { return data }
-
-            guard let key = getKey() else { return data }
-
-            return try String(data: AES.GCM.open(sealedBoxRestored, using: key), encoding: .utf8)
-        } catch { return data }
-    }
-    #endif
-
-    #if canImport(CryptoKit)
-    @available(iOS 13.0, *)
-    @available(tvOS 13.0, *)
-    @available(watchOS 6, *)
-    @available(macOS 10.15, *)
+    /// nil when the keychain can't give a stored key: data encrypted with a key that is not stored can't be read later
     private static func getKey() -> SymmetricKey? {
-
-        var query = [kSecClass: kSecClassGenericPassword,
+        let query = [kSecClass: kSecClassGenericPassword,
                      kSecAttrAccount: Crypt.ACCOUNT,
                      kSecUseDataProtectionKeychain: true,
                      kSecReturnData: true] as [String: Any]
 
         var item: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess {
-            if let optData = item as? Data {
-                return SymmetricKey(data: optData)
-            }
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess {
+            return (item as? Data).map { SymmetricKey(data: $0) }
+        }
+        guard status == errSecItemNotFound else {
             return nil
         }
 
         let key = SymmetricKey(size: .bits256)
-        query = [kSecClass: kSecClassGenericPassword,
-                 kSecAttrAccount: Crypt.ACCOUNT,
-                     kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock,
-                     kSecUseDataProtectionKeychain: true,
-                     kSecValueData: key.rawRepresentation] as [String: Any]
+        let attributes = [kSecClass: kSecClassGenericPassword,
+                          kSecAttrAccount: Crypt.ACCOUNT,
+                          kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock,
+                          kSecUseDataProtectionKeychain: true,
+                          kSecValueData: key.withUnsafeBytes { Data($0) }] as [String: Any]
 
-        _ = SecItemAdd(query as CFDictionary, nil)
-        return key
+        switch SecItemAdd(attributes as CFDictionary, nil) {
+        case errSecSuccess:
+            return key
+        case errSecDuplicateItem:
+            /// stored meanwhile from another thread
+            var stored: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &stored) == errSecSuccess else {
+                return nil
+            }
+            return (stored as? Data).map { SymmetricKey(data: $0) }
+        default:
+            return nil
+        }
     }
     #endif
 }
