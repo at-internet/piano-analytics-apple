@@ -110,10 +110,11 @@ final class StorageStep: Step {
             .map { $0.key }
     }
 
-    /// Files created before this date are deleted by deleteOfflineData
+    /// Files created before this date are deleted by deleteOfflineData. With no remaining days every file is,
+    /// even one whose date is ahead, e.g. a legacy local time name read after a time zone change
     final func expiryDate(remainingDays: Int?) -> Date {
         guard let remainingDays = remainingDays else {
-            return Date()
+            return Date.distantFuture
         }
         var dc = DateComponents()
         dc.day = -remainingDays

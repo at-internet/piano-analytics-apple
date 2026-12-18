@@ -1044,6 +1044,12 @@ class StorageStepTests: XCTestCase {
         XCTAssertFalse(StorageStep.shared.isExpired(directory + StorageStep.shared.makeFileName(date: now), limit: limit))
         XCTAssertTrue(StorageStep.shared.isExpired(directory + prefix + "unreadable", limit: limit))
         XCTAssertFalse(StorageStep.shared.isExpired(directory + "other-file", limit: limit))
+
+        /// deleting all offline data deletes files dated ahead too, e.g. legacy local time names after a time zone change
+        let all = StorageStep.shared.expiryDate(remainingDays: nil)
+        XCTAssertTrue(StorageStep.shared.isExpired(directory + StorageStep.shared.makeFileName(date: now.addingTimeInterval(3600)), limit: all))
+        XCTAssertTrue(StorageStep.shared.isExpired(directory + legacyName(now.addingTimeInterval(8 * 3600)), limit: all))
+        XCTAssertFalse(StorageStep.shared.isExpired(directory + "other-file", limit: all))
     }
 
     func testWrittenFileIsNeverSeenUnderATemporaryName() throws {
