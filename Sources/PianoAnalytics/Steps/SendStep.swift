@@ -28,7 +28,8 @@ import Foundation
 /// Sends stored requests over a single long lived URLSession: one at a time per host, in storage order.
 /// The next request to a host waits at least `offlineSendInterval` after the end of the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
-/// while the queues of other hosts go on. While the device is offline, every queue pauses.
+/// while the queues of other hosts go on; once older than `undeliveredEventLifetime`, it is deleted instead.
+/// While the device is offline, every queue pauses.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
 /// It is sent again only when the server surely did not process it, and it stays in storage until then.
@@ -379,23 +380,30 @@ final class SendStep: Step {
             complete(request, in: queue)
         case .notDelivered(let retryAfter):
             retry(request, in: queue, after: retryAfter ?? 0) {
-                /// the requests behind it go first after the pause
                 queue.pending.removeAll { $0 === request }
-                queue.pending.append(request)
+                if self.isOutdated(request) {
+                    /// its file is deleted: a host that never answers must not make the storage grow forever
+                    self.queuedKeys.remove(request.key)
+                } else {
+                    self.restore(request)
+                    /// the requests behind it go first after the pause
+                    queue.pending.append(request)
+                }
                 self.pause(queue, atLeast: retryAfter ?? 0)
             }
         case .offline:
             retry(request, in: queue, after: 0) {
+                self.restore(request)
                 self.pauseWhileOffline()
             }
         }
     }
 
-    /// Keeps the request in storage while it waits, then sends it again soon, or gives up for now after the last attempt
+    /// Sends the request again soon, keeping it in storage while it waits, or gives up for now after the last attempt
     private final func retry(_ request: Request, in queue: HostQueue, after minimum: TimeInterval, orGiveUp giveUp: () -> Void) {
-        restore(request)
         let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), minimum)
         if request.attempt < policy.maxAttempts && delay <= policy.maxRetryDelay {
+            restore(request)
             sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), interval)) {
                 self.send(request, in: queue)
             }
@@ -410,6 +418,15 @@ final class SendStep: Step {
     /// Up to 50% longer, so that clients failed by the same outage do not come back in sync
     private final func jittered(_ delay: TimeInterval) -> TimeInterval {
         return delay * Double.random(in: 1...1.5)
+    }
+
+    /// Whether the event is older than undeliveredEventLifetime, from its file date; a file name without a date never is
+    private final func isOutdated(_ request: Request) -> Bool {
+        guard let lifetime = extendedConfiguration.undeliveredEventLifetime,
+              let created = StorageStep.shared.fileDate(request.key) else {
+            return false
+        }
+        return Date().timeIntervalSince(created) > lifetime
     }
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place

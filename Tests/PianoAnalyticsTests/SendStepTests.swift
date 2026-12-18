@@ -839,6 +839,70 @@ class SendStepTests: XCTestCase {
         waitUntil { step.pendingCount == 0 }
     }
 
+    // MARK: Undelivered event lifetime
+
+    func testUndeliveredRequestOlderThanLifetimeIsDeleted() {
+        StubURLProtocol.reset([.status(503, [:])])
+        let step = makeStep()
+        let old = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-2 * 86_400))
+        let recent = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        send(step, makeModel([old, recent]))
+
+        /// after its last attempt the old request is deleted, the recent one is stored again
+        waitUntil { StubURLProtocol.requests.count >= 6 }
+        waitUntil { step.pendingCount == 1 }
+        waitUntil { fileExists(recent) }
+        XCTAssertFalse(fileExists(old))
+        XCTAssertEqual(Array(sentFiles().prefix(6)), [old, old, old, recent, recent, recent])
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+        settle()
+        XCTAssertFalse(sentFiles().dropFirst(3).contains(old))
+    }
+
+    func testUndeliveredEventLifetimeIsConfigurable() {
+        /// no attempt after the third one during the test
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.failure(.cannotFindHost)])
+        let step = makeStep(policy: policy) { $0.undeliveredEventLifetime = 30 }
+        let kept = makeStep(policy: policy) { $0.undeliveredEventLifetime = nil }
+        let old = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        let older = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-365 * 86_400))
+        send(step, makeModel([old], host: "https://one.test"))
+        send(kept, makeModel([older], host: "https://two.test"))
+
+        waitUntil { StubURLProtocol.requests.count == 6 }
+        waitUntil { step.pendingCount == 0 }
+        settle()
+        XCTAssertFalse(fileExists(old))
+        XCTAssertTrue(fileExists(older))
+        XCTAssertEqual(kept.pendingCount, 1)
+
+        deleteOfflineData(kept)
+        waitUntil { kept.pendingCount == 0 }
+    }
+
+    func testOldRequestIsKeptWhileOffline() {
+        /// no attempt after the third one during the test
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        let step = makeStep(policy: policy)
+        let old = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-2 * 86_400))
+        send(step, makeModel([old]))
+
+        /// it waits for the network to come back
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        settle()
+        XCTAssertTrue(fileExists(old))
+        XCTAssertEqual(step.pendingCount, 1)
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
     func testServerErrorPauseDoesNotEndWithNextFlush() {
         var policy = self.policy
         policy.minPause = 1

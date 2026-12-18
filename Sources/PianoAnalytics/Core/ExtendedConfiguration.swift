@@ -42,6 +42,13 @@ extension PA {
         /// Called once, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
         public var configureURLSession: ((URLSessionConfiguration) -> Void)? = nil
         
+        /// How long the SDK keeps an event it fails to deliver while the device is online, counted from the creation of the event, in seconds
+        ///
+        /// Such an event stays stored and is sent again later, e.g. when the server is down or a DNS filter blocks the collection domain.
+        /// Once it is older than this, the next failed send deletes it, so that the storage does not grow forever.
+        /// Events waiting for the network to come back are kept until sent. `nil` keeps every event until it is delivered.
+        public var undeliveredEventLifetime: TimeInterval? = 24 * 60 * 60
+
         /// Configure HTTP provider
         public var httpProvider: CustomHTTPProvider? = nil
 
