@@ -386,7 +386,7 @@ final class SendStep: Step {
             }
         case .offline:
             retry(request, in: queue, after: 0) {
-                self.pauseWhileOffline(queue)
+                self.pauseWhileOffline()
             }
         }
     }
@@ -429,7 +429,7 @@ final class SendStep: Step {
         }
     }
 
-    private final func pauseWhileOffline(_ queue: HostQueue) {
+    private final func pauseWhileOffline() {
         offline = true
         offlineID += 1
         let id = offlineID

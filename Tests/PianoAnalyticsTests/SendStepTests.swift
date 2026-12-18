@@ -47,17 +47,19 @@ final class StubURLProtocol: URLProtocol {
     private static var records: [Record] = []
     private static var delay: TimeInterval = 0
     private static var failing = Set<String>()
+    private static var offline = Set<String>()
     private static var loading = 0
     private static var maxLoading = 0
 
     /// Replies are used in order, the last one repeats; each one comes after the delay.
-    /// Requests for the failing files always get a 500
-    static func reset(_ replies: [Reply], delay: TimeInterval = 0, failing: Set<String> = []) {
+    /// Requests for the failing files always get a 500; requests for the offline files fail at once, as without network
+    static func reset(_ replies: [Reply], delay: TimeInterval = 0, failing: Set<String> = [], offline: Set<String> = []) {
         lock.lock()
         defer { lock.unlock() }
         self.replies = replies
         self.delay = delay
         self.failing = failing
+        self.offline = offline
         records = []
         loading = 0
         maxLoading = 0
@@ -82,8 +84,11 @@ final class StubURLProtocol: URLProtocol {
         records.append(Record(url: request.url!, timeout: request.timeoutInterval, headers: request.allHTTPHeaderFields ?? [:], date: Date()))
         loading += 1
         maxLoading = max(maxLoading, loading)
-        if let file = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "file" })?.value,
-           failing.contains(file) {
+        let file = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "file" })?.value ?? ""
+        if offline.contains(file) {
+            return (.failure(.notConnectedToInternet), 0)
+        }
+        if failing.contains(file) {
             return (.status(500, [:]), delay)
         }
         return (replies.count > 1 ? replies.removeFirst() : replies[0], delay)
@@ -432,6 +437,19 @@ class SendStepTests: XCTestCase {
         for i in 1..<dates.count {
             XCTAssertGreaterThanOrEqual(dates[i].timeIntervalSince(dates[i - 1]), 0.19, "gap before request \(i)")
         }
+    }
+
+    func testIntervalCountsFromTheEndOfTheRequest() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3)
+        send(makeStep(), makeModel(["a", "b"], intervalMs: 200))
+
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        let requests = StubURLProtocol.requests
+        guard requests.count >= 2 else {
+            return XCTFail("only \(requests.count) requests")
+        }
+        /// the reply to "a" takes 0.3 s, then "b" waits for the interval
+        XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 0.49)
     }
 
     func testFileQueuedTwiceIsQueuedOnce() {
@@ -794,6 +812,24 @@ class SendStepTests: XCTestCase {
         send(step, makeModel(["b"]))
         waitUntil(timeout: 2) { StubURLProtocol.requests.count == 5 }
         XCTAssertEqual(sentFiles(), ["a", "a", "a", "a", "b"])
+    }
+
+    func testOfflinePauseStopsEveryHost() {
+        var policy = self.policy
+        policy.minPause = 1
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3, offline: ["a"])
+        let step = makeStep(policy: policy)
+        let model = makeModel(["a"], host: "https://one.test")
+        makeModel(["b1", "b2"], host: "https://two.test").storage.forEach { model.storage[$0] = $1 }
+        send(step, model)
+
+        /// "a" finds the device offline while "b1" is being sent: "b2" waits for the end of the offline pause
+        waitUntil { self.sentFiles().contains("b2") }
+        let dates = Dictionary(zip(sentFiles(), StubURLProtocol.requests.map(\.date)), uniquingKeysWith: { first, _ in first })
+        guard let b1 = dates["b1"], let b2 = dates["b2"] else {
+            return XCTFail("sent \(sentFiles())")
+        }
+        XCTAssertGreaterThanOrEqual(b2.timeIntervalSince(b1), 0.9)
     }
 
     func testServerErrorPauseDoesNotEndWithNextFlush() {
