@@ -850,24 +850,25 @@ class SendStepTests: XCTestCase {
 
     // MARK: Undelivered event lifetime
 
-    func testUndeliveredRequestOlderThanLifetimeIsDeleted() {
+    func testUndeliveredRequestsOlderThanLifetimeAreDeleted() {
         StubURLProtocol.reset([.status(503, [:])])
         let step = makeStep()
-        let old = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-2 * 86_400))
+        let date = Date().addingTimeInterval(-2 * 86_400)
+        let old = (0..<3).map { _ in StorageStep.shared.makeFileName(date: date) }
         let recent = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
-        send(step, makeModel([old, recent]))
+        send(step, makeModel(old + [recent]))
 
-        /// after its last attempt the old request is deleted, the recent one is stored again
+        /// the first old request fails: every old request of its host is deleted, the recent one is stored again
         waitUntil { StubURLProtocol.requests.count >= 6 }
-        waitUntil { step.pendingCount == 1 }
         waitUntil { fileExists(recent) }
-        XCTAssertFalse(fileExists(old))
-        XCTAssertEqual(Array(sentFiles().prefix(6)), [old, old, old, recent, recent, recent])
+        XCTAssertEqual(step.pendingCount, 1)
+        XCTAssertEqual(old.filter { fileExists($0) }, [])
+        XCTAssertEqual(Array(sentFiles().prefix(6)), [old[0], old[0], old[0], recent, recent, recent])
 
         deleteOfflineData(step)
         waitUntil { step.pendingCount == 0 }
         settle()
-        XCTAssertFalse(sentFiles().dropFirst(3).contains(old))
+        XCTAssertEqual(sentFiles().filter { old.contains($0) }, [old[0], old[0], old[0]])
     }
 
     func testUndeliveredEventLifetimeIsConfigurable() {
