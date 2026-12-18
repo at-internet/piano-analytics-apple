@@ -31,11 +31,25 @@ extension PA {
     public struct ExtendedConfiguration {
         
         /// Create custom URLSession
+        ///
+        /// Called once, before the first request. The SDK sends all requests through the returned session and never invalidates it.
+        /// The session must stay valid for the lifetime of the app: creating a request on an invalidated session raises an exception.
+        /// When set, `configureURLSession` is not used.
         public var urlSession: (() -> URLSession)? = nil
-        
+
         /// Configure URL session
+        ///
+        /// Called once, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
         public var configureURLSession: ((URLSessionConfiguration) -> Void)? = nil
         
+        /// How long the SDK keeps events it fails to deliver while the device is online, counted from the creation of each event, in seconds
+        ///
+        /// Such events stay stored and are sent again later, e.g. when the server is down or a DNS filter blocks the collection domain.
+        /// Each time sending to a host fails, the stored events for that host older than this are deleted,
+        /// so that the storage does not grow forever. Events waiting for the network to come back are kept until sent.
+        /// `nil` keeps every event until it is delivered.
+        public var undeliveredEventLifetime: TimeInterval? = 24 * 60 * 60
+
         /// Configure HTTP provider
         public var httpProvider: CustomHTTPProvider? = nil
 

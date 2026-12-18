@@ -31,21 +31,117 @@ final class StorageStep: Step {
 
     static let shared: StorageStep = StorageStep()
 
-    private final let storageDateFormatter: DateFormatter = {
+    /// Date in offline file names, in UTC: "2026-12-17-09:41:00.123Z"
+    private final let fileDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS'Z'"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        return formatter
+    }()
+
+    /// Date in offline file names written by SDK versions up to 3.2, in local time
+    private final let legacyFileDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS"
         formatter.locale = Locale(identifier: "en_US_POSIX")
         return formatter
     }()
 
-    private init() {
+    /// Distinguishes files created within the same millisecond
+    private final let fileCounterLock = NSLock()
+    private final var fileCounter = 0
+
+    /// Stored requests decoded by the last read, by file. A file does not change once written,
+    /// so pending files, read again on every flush, are decrypted only once
+    private final let storedCacheLock = NSLock()
+    private final var storedCache: [String: BuiltModel] = [:]
+    /// Leftover temporary files not recovered yet, listed by the first read, when no write is in progress
+    private final var leftoverTemporaryFiles: Set<String>?
+
+    private final let decrypt: (String) -> Crypt.Decrypted
+
+    init(decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) }) {
+        self.decrypt = decrypt
+    }
+
+    /// A stored file, as read now
+    private enum StoredFile {
+        case model(BuiltModel)
+        /// Can't be read now, e.g. before the first unlock, or deleted meanwhile: may be read later
+        case unreadable
+        /// Encrypted with a key that no longer exists, or damaged: its events can never be sent
+        case damaged
     }
 
     // MARK: Constants
 
     private static let OfflineDataFilenamePrefix = "PianoAnalytics-Offline-File_"
+    /// A file is written under its final name with this prefix, then renamed
+    private static let TemporaryFilenamePrefix = "."
+    private static let FileCounterSeparator: Character = "_"
     private static let UriField = "uri"
     private static let BodyField = "body"
+
+    // MARK: Package methods
+
+    /// Offline file name: creation date first, so that names sort chronologically, then a counter, so that names are unique
+    final func makeFileName(date: Date = Date()) -> String {
+        fileCounterLock.lock()
+        defer { fileCounterLock.unlock() }
+        fileCounter = (fileCounter + 1) % 1_000_000
+        return String(format: "%@%@%@%06d", StorageStep.OfflineDataFilenamePrefix, fileDateFormatter.string(from: date), String(StorageStep.FileCounterSeparator), fileCounter)
+    }
+
+    /// Creation date of a stored file, for both "<prefix><UTC date>Z_<counter>" names and legacy "<prefix><local date>" names
+    final func fileDate(_ key: String) -> Date? {
+        guard let endIndex = key.endIndex(of: StorageStep.OfflineDataFilenamePrefix) else {
+            return nil
+        }
+        let date = String(key[endIndex...].prefix { $0 != StorageStep.FileCounterSeparator })
+        return date.hasSuffix("Z") ? fileDateFormatter.date(from: date) : legacyFileDateFormatter.date(from: date)
+    }
+
+    /// Stored file keys from the oldest file to the newest, legacy and current names mixed
+    final func chronologicalOrder(_ keys: [String]) -> [String] {
+        return keys
+            .map { (key: $0, date: fileDate($0) ?? Date.distantPast) }
+            .sorted { $0.date != $1.date ? $0.date < $1.date : $0.key < $1.key }
+            .map { $0.key }
+    }
+
+    /// Files created before this date are deleted by deleteOfflineData. With no remaining days every file is,
+    /// even one whose date is ahead, e.g. a legacy local time name read after a time zone change
+    final func expiryDate(remainingDays: Int?) -> Date {
+        guard let remainingDays = remainingDays else {
+            return Date.distantFuture
+        }
+        var dc = DateComponents()
+        dc.day = -remainingDays
+        return Calendar.current.date(byAdding: dc, to: Date()) ?? Date()
+    }
+
+    /// Whether deleteOfflineData removes a stored file; a file whose date can't be read is removed too
+    final func isExpired(_ key: String, limit: Date) -> Bool {
+        guard key.endIndex(of: StorageStep.OfflineDataFilenamePrefix) != nil else {
+            return false
+        }
+        guard let date = fileDate(key) else {
+            return true
+        }
+        return date < limit
+    }
+
+    /// Writes a request back to its file, when SendStep could not deliver it
+    final func restoreData(_ builtModel: BuiltModel, key: String, encryptionMode: EncryptionMode) -> Bool {
+        guard let url = URL(string: key),
+              let uri = builtModel.uri,
+              let body = builtModel.body,
+              let jsonData = PianoAnalyticsUtils.toJSONData([StorageStep.UriField: uri, StorageStep.BodyField: body]) else {
+            return false
+        }
+        return writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: encryptionMode)
+    }
 
     // MARK: Private methods
 
@@ -63,87 +159,147 @@ final class StorageStep: Step {
     }
 
     private final func storeData(_ builtDataJSONStr: String, encryptionMode: EncryptionMode) {
-
-        guard let documentsDirectory = self.getDocumentsDirectory(),
-              let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
+        guard let documentsDirectory = self.getDocumentsDirectory() else {
             return
         }
+        _ = writeData(builtDataJSONStr, to: documentsDirectory.appendingPathComponent(makeFileName()), encryptionMode: encryptionMode)
+    }
 
+    /// Writes aside under a hidden name readData ignores, then renames: SendStep writes files back while flushes read them,
+    /// and the temporary file of an atomic write starts with the final name
+    private final func writeData(_ builtDataJSONStr: String, to url: URL, encryptionMode: EncryptionMode) -> Bool {
+        guard let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
+            return false
+        }
+
+        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent(StorageStep.TemporaryFilenamePrefix + url.lastPathComponent)
         do {
-            try encryptedData.write(to: documentsDirectory.appendingPathComponent(String(format: "%@%@", StorageStep.OfflineDataFilenamePrefix, self.storageDateFormatter.string(from: Date()))), atomically: true, encoding: .utf8)
+            try Data(encryptedData.utf8).write(to: temporaryURL)
+            guard rename(temporaryURL.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return true
         } catch {
-            print("PianoAnalytics: error on StorageStep.storeData: \(error)")
+            try? FileManager.default.removeItem(at: temporaryURL)
+            print("PianoAnalytics: error on StorageStep.writeData: \(error)")
+            return false
         }
     }
 
     private final func readData() -> [String: BuiltModel] {
-        let fileManager = FileManager.default
-        #if os(tvOS)
-        let url = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        #else
-        let url = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        #endif
+        guard let documentsDirectory = getDocumentsDirectory() else {
+            return [:]
+        }
+        return readData(in: documentsDirectory)
+    }
+
+    final func readData(in directory: URL) -> [String: BuiltModel] {
+        storedCacheLock.lock()
+        defer { storedCacheLock.unlock() }
         var storedData = [String: BuiltModel]()
 
         do {
-            let files = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            recoverTemporaryFiles(in: directory)
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter {
                     $0.lastPathComponent.starts(with: StorageStep.OfflineDataFilenamePrefix)
                 }
-                .sorted(by: {
-                    $0.lastPathComponent < $1.lastPathComponent
-                }
-            )
             for f in files {
-                let content = try String(contentsOf: f)
-                if let data = Crypt.decrypt(data: content) {
-                    if let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) {
-                        storedData[f.absoluteString] = BuiltModel(
-                            uri: map[StorageStep.UriField],
-                            body: map[StorageStep.BodyField],
-                            chunks: nil,
-                            mustBeSaved: false
-                        )
-                    }
+                let key = f.absoluteString
+                if let model = storedCache[key] {
+                    storedData[key] = model
+                    continue
+                }
+                switch decode(f) {
+                case .model(let model):
+                    storedData[key] = model
+                case .unreadable:
+                    continue
+                case .damaged:
+                    try? FileManager.default.removeItem(at: f)
                 }
             }
         } catch {
             print("PianoAnalytics: error on StorageStep.readData: \(error)")
         }
 
+        /// files deleted since the last read leave the cache
+        storedCache = storedData
         return storedData
+    }
+
+    private final func decode(_ file: URL) -> StoredFile {
+        guard let content = try? Data(contentsOf: file) else {
+            return .unreadable
+        }
+        guard let string = String(data: content, encoding: .utf8) else {
+            return .damaged
+        }
+        switch decrypt(string) {
+        case .keyUnavailable:
+            return .unreadable
+        case .undecryptable:
+            return .damaged
+        case .data(let data):
+            guard let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) else {
+                return .damaged
+            }
+            return .model(BuiltModel(
+                uri: map[StorageStep.UriField],
+                body: map[StorageStep.BodyField],
+                chunks: nil,
+                mustBeSaved: false
+            ))
+        }
+    }
+
+    /// An app kill between writing a temporary file and renaming it leaves the temporary file:
+    /// a complete one is put back under its final name and a damaged one is deleted,
+    /// while one that can't be read now, e.g. before the first unlock, is tried again on the next read
+    private final func recoverTemporaryFiles(in directory: URL) {
+        if leftoverTemporaryFiles == nil {
+            let temporaryPrefix = StorageStep.TemporaryFilenamePrefix + StorageStep.OfflineDataFilenamePrefix
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            leftoverTemporaryFiles = Set(names.filter { $0.hasPrefix(temporaryPrefix) })
+        }
+        for name in leftoverTemporaryFiles ?? [] {
+            let file = directory.appendingPathComponent(name)
+            let finalURL = directory.appendingPathComponent(String(name.dropFirst(StorageStep.TemporaryFilenamePrefix.count)))
+            switch decode(file) {
+            case .unreadable where FileManager.default.fileExists(atPath: file.path):
+                continue
+            case .model where !FileManager.default.fileExists(atPath: finalURL.path):
+                guard rename(file.path, finalURL.path) == 0 else {
+                    continue
+                }
+            default:
+                try? FileManager.default.removeItem(at: file)
+            }
+            leftoverTemporaryFiles?.remove(name)
+        }
+    }
+
+    /// By file name, so that files that can't be read now are deleted too, and so are leftover temporary files,
+    /// which the next read would otherwise put back
+    final func deleteFiles(in directory: URL, expiredBefore limit: Date) {
+        let prefixes = [StorageStep.OfflineDataFilenamePrefix, StorageStep.TemporaryFilenamePrefix + StorageStep.OfflineDataFilenamePrefix]
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for f in files where prefixes.contains(where: { f.lastPathComponent.hasPrefix($0) }) && isExpired(f.absoluteString, limit: limit) {
+            do {
+                try FileManager.default.removeItem(at: f)
+            } catch {
+                print("PianoAnalytics: error on StorageStep.processDeleteOfflineData: \(error)")
+            }
+        }
     }
 
     // MARK: Step Implementation
 
     func processDeleteOfflineData(m: inout Model) {
-        var storageRemainingDate: Date
-        if let storageDaysRemaining = m.storageDaysRemaining {
-            var dc = DateComponents()
-            dc.day = -storageDaysRemaining
-            storageRemainingDate = Calendar.current.date(byAdding: dc, to: Date()) ?? Date()
-        } else {
-            storageRemainingDate = Date()
+        guard let documentsDirectory = getDocumentsDirectory() else {
+            return
         }
-
-        let stored = readData()
-        for key in stored.keys {
-            do {
-                if let url = URL(string: key) {
-                    if let endIndex = url.absoluteString.endIndex(of: StorageStep.OfflineDataFilenamePrefix) {
-                        if let fileDate = storageDateFormatter.date(from: String(url.absoluteString[endIndex...])) {
-                            if fileDate < storageRemainingDate {
-                                try FileManager.default.removeItem(at: url)
-                            }
-                        } else {
-                            try FileManager.default.removeItem(at: url)
-                        }
-                    }
-                }
-            } catch {
-                print("PianoAnalytics: error on SendStep.processDeleteOfflineData: \(error)")
-            }
-        }
+        deleteFiles(in: documentsDirectory, expiredBefore: expiryDate(remainingDays: m.storageDaysRemaining))
     }
 
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {

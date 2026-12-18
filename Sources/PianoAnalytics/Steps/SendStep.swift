@@ -25,14 +25,115 @@
 
 import Foundation
 
+/// Sends stored requests over a single long lived URLSession: one at a time per host, in storage order.
+/// The next request to a host waits at least `offlineSendInterval` after the end of the previous one.
+/// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
+/// while the queues of other hosts go on; the requests of that host older than `undeliveredEventLifetime` are deleted.
+/// While the device is offline, every queue pauses.
+///
+/// A request is sent at most once: its stored file is deleted right before the request goes out.
+/// It is sent again only when the server surely did not process it, and it stays in storage until then.
 final class SendStep: Step {
-    
-    private lazy var sendStepWorkingQueue: DispatchQueue = {
-        DispatchQueue(label: "PianoSendStepWorkingQueue")
-    }()
+
+    /// Timing parameters of the send queues
+    struct Policy {
+        var requestTimeout: TimeInterval = 30
+        var resourceTimeout: TimeInterval = 120
+        var maxAttempts = 3
+        /// Minimum delay before the second attempt, doubled for each next one
+        var retryDelay: TimeInterval = 1
+        /// A longer delay (from Retry-After) pauses the host queue instead
+        var maxRetryDelay: TimeInterval = 10
+        /// Minimum pause of a host queue after the last failed attempt of a request, doubled until a request is delivered;
+        /// also the pause of every queue while the device is offline
+        var minPause: TimeInterval = 30
+        var maxPause: TimeInterval = 600
+        var maxRetryAfter: TimeInterval = 3600
+    }
+
+    enum Outcome: Equatable {
+        /// Server accepted the events
+        case delivered
+        /// Server did not process the events, or never got them: safe to send them again
+        case notDelivered(retryAfter: TimeInterval?)
+        /// The device has no usable network: the request did not go out
+        case offline
+        /// Server rejected the events, or may have processed them: never send them again
+        case dropped
+    }
+
+    private final class Request {
+        let key: String
+        let model: BuiltModel
+        /// "host:port" of the request, which picks its queue
+        let host: String
+        let userAgent: String
+        let encryptionMode: EncryptionMode
+        /// Creation date of the events, from the file name
+        let created: Date?
+        var attempt = 0
+        /// The stored file is deleted, the request lives in memory only
+        var claimed = false
+        /// Offline data was deleted: never send or store the request again
+        var discarded = false
+
+        init(key: String, model: BuiltModel, userAgent: String, encryptionMode: EncryptionMode) {
+            self.key = key
+            self.model = model
+            self.host = model.uri.flatMap { URLComponents(string: $0) }.map { "\($0.host ?? ""):\($0.port.map(String.init) ?? "")" } ?? ""
+            self.userAgent = userAgent
+            self.encryptionMode = encryptionMode
+            self.created = StorageStep.shared.fileDate(key)
+        }
+    }
+
+    /// Requests to one host, accessed on sendStepWorkingQueue only
+    private final class HostQueue {
+        var pending: [Request] = []
+        /// A request is being sent, or waits for its next attempt
+        var busy = false
+        /// A request kept failing: the queue waits before sending again. Nothing ends the pause early,
+        /// so a new one only begins after the timer of the previous one fired
+        var paused = false
+        /// Pause after the next failure, reset by a delivery
+        var nextPause: TimeInterval
+        /// End of the last request that went out
+        var lastRequestEnd: DispatchTime?
+
+        init(nextPause: TimeInterval) {
+            self.nextPause = nextPause
+        }
+    }
+
+    /// Tells whether a request started going out, from the metrics URLSession delivers before the completion handler
+    private final class MetricsObserver: NSObject, URLSessionTaskDelegate {
+        private let lock = NSLock()
+        private var metrics: URLSessionTaskMetrics?
+        /// The delegate of an app session may expect the metrics of every task
+        private weak var sessionDelegate: URLSessionTaskDelegate?
+
+        init(sessionDelegate: URLSessionDelegate?) {
+            self.sessionDelegate = sessionDelegate as? URLSessionTaskDelegate
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            lock.lock()
+            self.metrics = metrics
+            lock.unlock()
+            sessionDelegate?.urlSession?(session, task: task, didFinishCollecting: metrics)
+        }
+
+        /// nil when the metrics do not tell, e.g. for a request loaded by a custom URLProtocol
+        var requestStarted: Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            let loads = metrics?.transactionMetrics.filter { $0.resourceFetchType == .networkLoad } ?? []
+            return loads.isEmpty ? nil : loads.contains { $0.requestStartDate != nil }
+        }
+    }
 
     // MARK: Constructors
-    
+
     private static var _instance: SendStep?
     static let shared: (PA.ExtendedConfiguration) -> SendStep = { ec in
         if _instance == nil {
@@ -40,109 +141,370 @@ final class SendStep: Step {
         }
         return _instance ?? SendStep(ec: ec)
     }
-    
-    private final let extendedConfiguration: PA.ExtendedConfiguration
 
-    private init(ec: PA.ExtendedConfiguration) {
+    private final let extendedConfiguration: PA.ExtendedConfiguration
+    private final let policy: Policy
+    private final let sendStepWorkingQueue = DispatchQueue(label: "PianoSendStepWorkingQueue")
+
+    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy()) {
         extendedConfiguration = ec
+        self.policy = policy
     }
+
+    // MARK: Queue state, accessed on sendStepWorkingQueue only
+
+    /// Shared by all requests so connections are reused; never invalidated, as it may belong to the app
+    private final lazy var session: URLSession = makeSession()
+    /// By "host:port"
+    private final var queues: [String: HostQueue] = [:]
+    private final var queuedKeys = Set<String>()
+    /// The device is offline: every queue pauses until the next flush, or for a while
+    private final var offline = false
+    /// Identifies the current offline pause, so that the timer of an earlier one does not end it
+    private final var offlineID = 0
+    /// Minimum idle time between two requests to a host, from offlineSendInterval
+    private final var interval: TimeInterval = 0
 
     // MARK: Constants
 
-    private static let TimeoutMs = 10_000.0
-    private static let MaxRetry = 3
-    private static let SleepTime = UInt32(0.4)
+    /// Errors raised before the request goes out; used when the metrics do not tell
+    private static let NotSentErrors: Set<URLError.Code> = [
+        .notConnectedToInternet,
+        .internationalRoamingOff,
+        .callIsActive,
+        .dataNotAllowed,
+        .cannotFindHost,
+        .dnsLookupFailed,
+        .cannotConnectToHost
+    ]
+
+    /// Errors meaning the device has no usable network
+    private static let OfflineErrors: Set<URLError.Code> = [
+        .notConnectedToInternet,
+        .internationalRoamingOff,
+        .callIsActive,
+        .dataNotAllowed
+    ]
+
+    // MARK: Package methods
+
+    static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?) -> Outcome {
+        if let response = response as? HTTPURLResponse {
+            switch response.statusCode {
+            case 200...399:
+                return .delivered
+            case 408, 429, 500...599:
+                return .notDelivered(retryAfter: retryAfter(response))
+            default:
+                /// other 4xx: the request itself is wrong and fails the same way every time
+                return .dropped
+            }
+        }
+
+        let code = (error as? URLError)?.code
+        let notSent: Bool
+        if let requestStarted = requestStarted {
+            notSent = !requestStarted
+        } else {
+            notSent = code.map { NotSentErrors.contains($0) } ?? false
+        }
+        guard notSent else {
+            /// timeout, lost connection... after the request started going out: the server may have processed it
+            return .dropped
+        }
+        if let code = code, OfflineErrors.contains(code) {
+            return .offline
+        }
+        return .notDelivered(retryAfter: nil)
+    }
+
+    /// Number of requests waiting or being sent, for tests
+    var pendingCount: Int {
+        return sendStepWorkingQueue.sync { queues.values.reduce(0) { $0 + $1.pending.count } }
+    }
 
     // MARK: Private methods
 
-    private final func sendStoredData(_ stored: [String: BuiltModel], userAgent: String, intervalInMs: Double) {
-        for (index, data) in stored.enumerated() {
-            let delay = Double(index) * (intervalInMs / 1000)
-            self.sendStoredChunk(data: data.value, userAgent: userAgent, key: data.key, delay: delay)
+    private static func retryAfter(_ response: HTTPURLResponse) -> TimeInterval? {
+        guard let value = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces) else {
+            return nil
         }
+        if let seconds = Int(value) {
+            return TimeInterval(max(seconds, 0))
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value).map { max($0.timeIntervalSinceNow, 0) }
     }
 
-    private final func sendStoredChunk(data: BuiltModel, userAgent: String, key: String, delay: Double) {
-        sendStepWorkingQueue.asyncAfter(deadline: .now() + delay) {
-            self.send(data, userAgent: userAgent)
+    private final func makeSession() -> URLSession {
+        if let urlSession = extendedConfiguration.urlSession {
+            return urlSession()
         }
-        do {
-            if let url = URL(string: key), FileManager.default.fileExists(atPath: key.replacingOccurrences(of: "file://", with: "")) {
-                try FileManager.default.removeItem(at: url)
-            }
-        } catch {
-            print("PianoAnalytics: error on SendStep.sendStoredData: \(error)")
-        }
+        let sessionConfig = URLSessionConfiguration.default
+        sessionConfig.timeoutIntervalForRequest = policy.requestTimeout
+        sessionConfig.timeoutIntervalForResource = policy.resourceTimeout
+        extendedConfiguration.configureURLSession?(sessionConfig)
+        return URLSession(configuration: sessionConfig)
     }
 
-    private final func send(_ builtModel: BuiltModel, userAgent: String) {
-        guard let uri = builtModel.uri,
-              let body = builtModel.body,
+    private final func makeURLRequest(_ request: Request) -> URLRequest? {
+        guard let uri = request.model.uri,
+              let body = request.model.body,
               var urlComponents = URLComponents(string: uri) else {
-            return
+            return nil
         }
-        
+
         if let query = extendedConfiguration.httpProvider?.query {
             urlComponents.queryItems = (urlComponents.queryItems ?? []) + query.map { URLQueryItem(name: $0, value: $1) }
         }
-        
+
         guard let url = urlComponents.url else {
+            return nil
+        }
+
+        /// an explicit request timeout overrides the session one, so take it from the session
+        var urlRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: session.configuration.timeoutIntervalForRequest)
+        if request.userAgent != "" {
+            urlRequest.setValue(request.userAgent, forHTTPHeaderField: "User-Agent")
+        }
+        urlRequest.httpMethod = "POST"
+        urlRequest.httpBody = Data(body.utf8)
+
+        extendedConfiguration.httpProvider?.headers.forEach { urlRequest.setValue($1, forHTTPHeaderField: $0) }
+        return urlRequest
+    }
+
+    private final func enqueue(_ stored: [String: BuiltModel], conf: Configuration) {
+        let userAgent = conf.get(ConfigurationKey.CustomUserAgent)
+        let interval = Double(conf.get(ConfigurationKey.OfflineSendInterval).toInt()) / 1000
+        let encryptionMode = EncryptionMode(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
+
+        sendStepWorkingQueue.async {
+            self.interval = max(interval, 0)
+            let added = stored.filter { !self.queuedKeys.contains($0.key) }
+            for key in StorageStep.shared.chronologicalOrder(Array(added.keys)) {
+                guard let model = added[key] else {
+                    continue
+                }
+                let request = Request(key: key, model: model, userAgent: userAgent, encryptionMode: encryptionMode)
+                self.queuedKeys.insert(key)
+                self.queue(for: request.host).pending.append(request)
+            }
+            /// a flush comes from a new event or from the app: the network may be back
+            self.offline = false
+            self.processAll()
+        }
+    }
+
+    private final func queue(for host: String) -> HostQueue {
+        if let queue = queues[host] {
+            return queue
+        }
+        let queue = HostQueue(nextPause: policy.minPause)
+        queues[host] = queue
+        return queue
+    }
+
+    private final func processAll() {
+        queues.values.forEach { processNext($0) }
+    }
+
+    private final func processNext(_ queue: HostQueue) {
+        guard !queue.busy else {
+            return
+        }
+        /// a discarded request completes without going out, so it does not wait for a pause to end
+        guard let request = queue.pending.first(where: { $0.discarded }) ?? (queue.paused || offline ? nil : queue.pending.first) else {
+            return
+        }
+        queue.busy = true
+        /// a deadline in the past runs at once
+        sendStepWorkingQueue.asyncAfter(deadline: queue.lastRequestEnd.map { $0 + interval } ?? .now()) {
+            self.send(request, in: queue)
+        }
+    }
+
+    private final func send(_ request: Request, in queue: HostQueue) {
+        guard !request.discarded else {
+            complete(request, in: queue)
+            return
+        }
+        if !request.claimed {
+            /// the file is already gone when another flush sent it or offline data was deleted
+            guard claim(request.key) else {
+                complete(request, in: queue)
+                return
+            }
+            request.claimed = true
+        }
+        guard let urlRequest = makeURLRequest(request) else {
+            complete(request, in: queue)
             return
         }
 
-        let sessionConfig = URLSessionConfiguration.default
-        sessionConfig.timeoutIntervalForResource = SendStep.TimeoutMs
-        
-        extendedConfiguration.configureURLSession?(sessionConfig)
-
-        var request = URLRequest(url: url, cachePolicy: NSURLRequest.CachePolicy.reloadIgnoringLocalCacheData, timeoutInterval: SendStep.TimeoutMs)
-        if userAgent != "" {
-            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        }
-        request.httpMethod = "POST"
-        request.httpBody = Data(body.utf8)
-        
-        extendedConfiguration.httpProvider?.headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-
-        var success = false
-        var count = 0
-
-        repeat {
-            count += 1
-            let session = extendedConfiguration.urlSession?() ?? URLSession(configuration: sessionConfig)
-            let semaphore = DispatchSemaphore(value: 0)
-
-            session.dataTask(with: request) {_, response, _ in
-                if let res = response as? HTTPURLResponse {
-                    success = res.statusCode >= 200 && res.statusCode <= 399
-                }
-                session.finishTasksAndInvalidate()
-                semaphore.signal()
-            }.resume()
-
-            _ = semaphore.wait(timeout: DispatchTime.distantFuture)
-
-            if !success {
-                sleep(SendStep.SleepTime)
+        request.attempt += 1
+        let observer = MetricsObserver(sessionDelegate: session.delegate)
+        let task = session.dataTask(with: urlRequest) { _, response, error in
+            let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted)
+            self.sendStepWorkingQueue.async {
+                self.handle(outcome, of: request, in: queue)
             }
-        } while !success && count < SendStep.MaxRetry
+        }
+        task.delegate = observer
+        task.resume()
+    }
+
+    private final func claim(_ key: String) -> Bool {
+        guard let url = URL(string: key) else {
+            return false
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private final func handle(_ outcome: Outcome, of request: Request, in queue: HostQueue) {
+        queue.lastRequestEnd = .now()
+        guard !request.discarded else {
+            complete(request, in: queue)
+            return
+        }
+        switch outcome {
+        case .delivered:
+            queue.nextPause = policy.minPause
+            complete(request, in: queue)
+        case .dropped:
+            complete(request, in: queue)
+        case .notDelivered(let retryAfter):
+            retry(request, in: queue, after: retryAfter ?? 0) {
+                self.deleteOutdatedRequests(in: queue)
+                if queue.pending.contains(where: { $0 === request }) {
+                    self.restore(request)
+                    /// the requests behind it go first after the pause
+                    queue.pending.removeAll { $0 === request }
+                    queue.pending.append(request)
+                }
+                self.pause(queue, atLeast: retryAfter ?? 0)
+            }
+        case .offline:
+            retry(request, in: queue, after: 0) {
+                self.restore(request)
+                self.pauseWhileOffline()
+            }
+        }
+    }
+
+    /// Sends the request again soon, keeping it in storage while it waits, or gives up for now after the last attempt
+    private final func retry(_ request: Request, in queue: HostQueue, after minimum: TimeInterval, orGiveUp giveUp: () -> Void) {
+        let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), minimum)
+        if request.attempt < policy.maxAttempts && delay <= policy.maxRetryDelay {
+            restore(request)
+            sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), interval)) {
+                self.send(request, in: queue)
+            }
+        } else {
+            request.attempt = 0
+            queue.busy = false
+            giveUp()
+            processNext(queue)
+        }
+    }
+
+    /// Up to 50% longer, so that clients failed by the same outage do not come back in sync
+    private final func jittered(_ delay: TimeInterval) -> TimeInterval {
+        return delay * Double.random(in: 1...1.5)
+    }
+
+    /// Sending to the host failed: its requests older than undeliveredEventLifetime are deleted, not only the one that failed,
+    /// so that a host that never answers does not make the storage grow forever
+    private final func deleteOutdatedRequests(in queue: HostQueue) {
+        guard let lifetime = extendedConfiguration.undeliveredEventLifetime else {
+            return
+        }
+        let limit = Date().addingTimeInterval(-lifetime)
+        queue.pending.removeAll { request in
+            /// a file name without a date is never outdated
+            guard let created = request.created, created < limit else {
+                return false
+            }
+            /// the file of a request that is not being sent is still stored
+            if !request.claimed {
+                _ = claim(request.key)
+            }
+            queuedKeys.remove(request.key)
+            return true
+        }
+    }
+
+    /// Writes the request back under its original name, so it survives an app kill and keeps its place
+    private final func restore(_ request: Request) {
+        if StorageStep.shared.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode) {
+            request.claimed = false
+        }
+    }
+
+    private final func pause(_ queue: HostQueue, atLeast minimum: TimeInterval) {
+        let duration = min(jittered(max(queue.nextPause, minimum)), policy.maxRetryAfter)
+        queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
+        queue.paused = true
+        sendStepWorkingQueue.asyncAfter(deadline: .now() + duration) {
+            queue.paused = false
+            self.processNext(queue)
+        }
+    }
+
+    private final func pauseWhileOffline() {
+        offline = true
+        offlineID += 1
+        let id = offlineID
+        sendStepWorkingQueue.asyncAfter(deadline: .now() + jittered(policy.minPause)) {
+            if self.offline && self.offlineID == id {
+                self.offline = false
+                self.processAll()
+            }
+        }
+    }
+
+    private final func complete(_ request: Request, in queue: HostQueue) {
+        queue.pending.removeAll { $0 === request }
+        queuedKeys.remove(request.key)
+        queue.busy = false
+        processNext(queue)
     }
 
     // MARK: Step Implementation
 
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
-        /// REQUIREMENTS
-        let conf = m.configuration
-        let stored = m.storage
-
-        let userAgent = conf.get(ConfigurationKey.CustomUserAgent)
-        let offlineSendInterval = Double(conf.get(ConfigurationKey.OfflineSendInterval).toInt())
-        self.sendStoredData(stored, userAgent: userAgent, intervalInMs: offlineSendInterval)
-
+        enqueue(m.storage, conf: m.configuration)
         return true
     }
 
     func processSendEvents(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
         return processSendOfflineData(m: &m, p: p)
+    }
+
+    /// Runs after StorageStep deleted the offline files: drops the queued requests of deleted files
+    func processDeleteOfflineData(m: inout Model) {
+        let storage = StorageStep.shared
+        let limit = storage.expiryDate(remainingDays: m.storageDaysRemaining)
+        sendStepWorkingQueue.async {
+            for queue in self.queues.values {
+                for request in queue.pending where storage.isExpired(request.key, limit: limit) {
+                    request.discarded = true
+                    /// the file was written back after StorageStep deleted the offline files
+                    if !request.claimed, let url = URL(string: request.key) {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                }
+            }
+            /// discarded requests that wait for a pause to end complete now
+            self.processAll()
+        }
     }
 }

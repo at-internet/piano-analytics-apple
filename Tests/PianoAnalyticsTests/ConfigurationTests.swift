@@ -102,6 +102,15 @@ class ConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.get(key), value, "Error in the withPath function")
     }
 
+    func testWithOfflineEncryptionMode() throws {
+        let key = ConfigurationKey.OfflineEncryptionMode
+        for mode in ["none", "ifCompatible", "force"] {
+            XCTAssertEqual(ConfigurationBuilder().withOfflineEncryptionMode(mode).build().get(key), mode)
+            XCTAssertEqual(ConfigurationBuilder(parameters: [key.rawValue: mode]).build().get(key), mode)
+        }
+        XCTAssertEqual(ConfigurationBuilder().withOfflineEncryptionMode("unknown").build().get(key), "ifCompatible")
+    }
+
     // TODO all the with... functions
     // TODO test all the public functions
 

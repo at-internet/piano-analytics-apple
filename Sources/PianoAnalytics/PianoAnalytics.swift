@@ -47,7 +47,7 @@ public final class PianoAnalytics {
     // MARK: PUBLIC SECTION
     
     /// SDK version
-    public static let sdkVersion = "3.2.2"
+    public static let sdkVersion = "3.3.0"
 
     /// Send event
     ///
