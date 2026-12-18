@@ -24,6 +24,7 @@
 //
 
 import XCTest
+import CryptoKit
 @testable import PianoAnalytics
 
 class CryptTests: XCTestCase {
@@ -36,7 +37,7 @@ class CryptTests: XCTestCase {
         if let encrypted = Crypt.encrypt(data: data, encryptionMode: .Force) {
             /// the keychain gives a stored key: data is encrypted and reads back
             XCTAssertNotEqual(encrypted, data)
-            XCTAssertEqual(Crypt.decrypt(data: encrypted), data)
+            XCTAssertEqual(Crypt.decrypt(data: encrypted), .data(data))
             XCTAssertNotEqual(Crypt.encrypt(data: data, encryptionMode: .IfCompatible), data)
         } else {
             /// no stored key, e.g. an unsigned macOS process: data is not encrypted with a key that would be lost
@@ -46,6 +47,19 @@ class CryptTests: XCTestCase {
 
     func testUnencryptedDataReadsBackAsIs() {
         /// stored with encryption off, or by SDK versions that did not encrypt on macOS
-        XCTAssertEqual(Crypt.decrypt(data: data), data)
+        XCTAssertEqual(Crypt.decrypt(data: data), .data(data))
+    }
+
+    func testDecryptionTellsWhetherDataCanBeReadLater() throws {
+        let key = SymmetricKey(size: .bits256)
+        let sealed = try XCTUnwrap(Crypt.seal(data, using: key))
+
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { key }), .data(data))
+        /// the keychain can't give the key now: the data may be read later
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { nil }), .keyUnavailable)
+        /// the stored key is another one: the key of the data no longer exists
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { SymmetricKey(size: .bits256) }), .undecryptable)
+        /// unencrypted data does not need the keychain
+        XCTAssertEqual(Crypt.decrypt(data: data, key: { XCTFail("key asked for"); return nil }), .data(data))
     }
 }

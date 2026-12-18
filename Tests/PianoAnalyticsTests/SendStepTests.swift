@@ -989,6 +989,70 @@ class StorageStepTests: XCTestCase {
         XCTAssertEqual(storage.readData(in: directory).values.first?.body, "second")
     }
 
+    private func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("StorageStepTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    private func names(in directory: URL) throws -> Set<String> {
+        return Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    }
+
+    func testFileThatCanNeverBeReadIsDeleted() throws {
+        let directory = try makeDirectory()
+        /// stands for Crypt: "sealed-*" files are encrypted
+        let storage = StorageStep(decrypt: { content in
+            switch content {
+            case "sealed-locked": return .keyUnavailable
+            case "sealed-lost-key": return .undecryptable
+            default: return .data(content)
+            }
+        })
+        let files = (0..<4).map { _ in storage.makeFileName() }
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: directory.appendingPathComponent(files[0]))
+        try Data("sealed-locked".utf8).write(to: directory.appendingPathComponent(files[1]))
+        try Data("sealed-lost-key".utf8).write(to: directory.appendingPathComponent(files[2]))
+        try Data("{\"uri\":\"https://coll".utf8).write(to: directory.appendingPathComponent(files[3]))
+
+        let stored = storage.readData(in: directory)
+
+        XCTAssertEqual(stored.values.map(\.body), ["kept"])
+        /// a file that can't be read now stays for a later read
+        XCTAssertEqual(try names(in: directory), [files[0], files[1]])
+    }
+
+    func testDeleteOfflineDataDeletesFilesThatCanNotBeReadNow() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep(decrypt: { _ in .keyUnavailable })
+        let old = storage.makeFileName(date: Date().addingTimeInterval(-2 * 86_400))
+        let recent = storage.makeFileName()
+        try Data("sealed".utf8).write(to: directory.appendingPathComponent(old))
+        try Data("sealed".utf8).write(to: directory.appendingPathComponent(recent))
+
+        storage.deleteFiles(in: directory, expiredBefore: storage.expiryDate(remainingDays: 1))
+
+        XCTAssertEqual(try names(in: directory), [recent])
+    }
+
+    func testLeftoverTemporaryFileIsRecoveredOnceReadable() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        let name = storage.makeFileName()
+        let temporary = directory.appendingPathComponent("." + name)
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: temporary)
+        /// as before the first unlock
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: temporary.path)
+
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
+        XCTAssertEqual(try names(in: directory), ["." + name])
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: temporary.path)
+        XCTAssertEqual(storage.readData(in: directory).values.map(\.body), ["kept"])
+        XCTAssertEqual(try names(in: directory), [name])
+    }
+
     func testLeftoverTemporaryFilesAreRecovered() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("StorageStepTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -56,10 +56,22 @@ final class StorageStep: Step {
     /// so pending files, read again on every flush, are decrypted only once
     private final let storedCacheLock = NSLock()
     private final var storedCache: [String: BuiltModel] = [:]
-    /// Leftover temporary files are handled once, before the first read, when no write is in progress
-    private final var temporaryFilesRecovered = false
+    /// Leftover temporary files not recovered yet, listed by the first read, when no write is in progress
+    private final var leftoverTemporaryFiles: Set<String>?
 
-    init() {
+    private final let decrypt: (String) -> Crypt.Decrypted
+
+    init(decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) }) {
+        self.decrypt = decrypt
+    }
+
+    /// A stored file, as read now
+    private enum StoredFile {
+        case model(BuiltModel)
+        /// Can't be read now, e.g. before the first unlock, or deleted meanwhile: may be read later
+        case unreadable
+        /// Encrypted with a key that no longer exists, or damaged: its events can never be sent
+        case damaged
     }
 
     // MARK: Constants
@@ -184,10 +196,7 @@ final class StorageStep: Step {
         var storedData = [String: BuiltModel]()
 
         do {
-            if !temporaryFilesRecovered {
-                temporaryFilesRecovered = true
-                recoverTemporaryFiles(in: directory)
-            }
+            recoverTemporaryFiles(in: directory)
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter {
                     $0.lastPathComponent.starts(with: StorageStep.OfflineDataFilenamePrefix)
@@ -198,9 +207,13 @@ final class StorageStep: Step {
                     storedData[key] = model
                     continue
                 }
-                /// the send queue may delete a file meanwhile
-                if let model = decode(f) {
+                switch decode(f) {
+                case .model(let model):
                     storedData[key] = model
+                case .unreadable:
+                    continue
+                case .damaged:
+                    try? FileManager.default.removeItem(at: f)
                 }
             }
         } catch {
@@ -212,47 +225,76 @@ final class StorageStep: Step {
         return storedData
     }
 
-    private final func decode(_ file: URL) -> BuiltModel? {
-        guard let content = try? String(contentsOf: file, encoding: .utf8),
-              let data = Crypt.decrypt(data: content),
-              let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) else {
-            return nil
+    private final func decode(_ file: URL) -> StoredFile {
+        guard let content = try? Data(contentsOf: file) else {
+            return .unreadable
         }
-        return BuiltModel(
-            uri: map[StorageStep.UriField],
-            body: map[StorageStep.BodyField],
-            chunks: nil,
-            mustBeSaved: false
-        )
+        guard let string = String(data: content, encoding: .utf8) else {
+            return .damaged
+        }
+        switch decrypt(string) {
+        case .keyUnavailable:
+            return .unreadable
+        case .undecryptable:
+            return .damaged
+        case .data(let data):
+            guard let map = PianoAnalyticsUtils.fromJSONData(Data(data.utf8)) else {
+                return .damaged
+            }
+            return .model(BuiltModel(
+                uri: map[StorageStep.UriField],
+                body: map[StorageStep.BodyField],
+                chunks: nil,
+                mustBeSaved: false
+            ))
+        }
     }
 
     /// An app kill between writing a temporary file and renaming it leaves the temporary file:
-    /// a complete one is put back under its final name, an incomplete one is deleted
+    /// a complete one is put back under its final name and a damaged one is deleted,
+    /// while one that can't be read now, e.g. before the first unlock, is tried again on the next read
     private final func recoverTemporaryFiles(in directory: URL) {
-        let temporaryPrefix = "." + StorageStep.OfflineDataFilenamePrefix
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.lastPathComponent.hasPrefix(temporaryPrefix) {
-            let finalURL = directory.appendingPathComponent(String(file.lastPathComponent.dropFirst()))
-            if decode(file) != nil && !FileManager.default.fileExists(atPath: finalURL.path) && rename(file.path, finalURL.path) == 0 {
+        if leftoverTemporaryFiles == nil {
+            let temporaryPrefix = "." + StorageStep.OfflineDataFilenamePrefix
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            leftoverTemporaryFiles = Set(names.filter { $0.hasPrefix(temporaryPrefix) })
+        }
+        for name in leftoverTemporaryFiles ?? [] {
+            let file = directory.appendingPathComponent(name)
+            let finalURL = directory.appendingPathComponent(String(name.dropFirst()))
+            switch decode(file) {
+            case .unreadable where FileManager.default.fileExists(atPath: file.path):
                 continue
+            case .model where !FileManager.default.fileExists(atPath: finalURL.path):
+                guard rename(file.path, finalURL.path) == 0 else {
+                    continue
+                }
+            default:
+                try? FileManager.default.removeItem(at: file)
             }
-            try? FileManager.default.removeItem(at: file)
+            leftoverTemporaryFiles?.remove(name)
+        }
+    }
+
+    /// By file name, so that files that can't be read now are deleted too
+    final func deleteFiles(in directory: URL, expiredBefore limit: Date) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for f in files where f.lastPathComponent.starts(with: StorageStep.OfflineDataFilenamePrefix) && isExpired(f.absoluteString, limit: limit) {
+            do {
+                try FileManager.default.removeItem(at: f)
+            } catch {
+                print("PianoAnalytics: error on StorageStep.processDeleteOfflineData: \(error)")
+            }
         }
     }
 
     // MARK: Step Implementation
 
     func processDeleteOfflineData(m: inout Model) {
-        let limit = expiryDate(remainingDays: m.storageDaysRemaining)
-        for key in readData().keys where isExpired(key, limit: limit) {
-            do {
-                if let url = URL(string: key) {
-                    try FileManager.default.removeItem(at: url)
-                }
-            } catch {
-                print("PianoAnalytics: error on StorageStep.processDeleteOfflineData: \(error)")
-            }
+        guard let documentsDirectory = getDocumentsDirectory() else {
+            return
         }
+        deleteFiles(in: documentsDirectory, expiredBefore: expiryDate(remainingDays: m.storageDaysRemaining))
     }
 
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
