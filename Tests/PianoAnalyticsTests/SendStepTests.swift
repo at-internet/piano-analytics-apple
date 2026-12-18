@@ -1072,6 +1072,22 @@ class StorageStepTests: XCTestCase {
         XCTAssertEqual(try names(in: directory), [recent])
     }
 
+    func testDeleteOfflineDataDeletesLeftoverTemporaryFiles() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        let old = storage.makeFileName(date: Date().addingTimeInterval(-2 * 86_400))
+        let recent = storage.makeFileName()
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"deleted\"}".utf8).write(to: directory.appendingPathComponent("." + old))
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: directory.appendingPathComponent("." + recent))
+
+        storage.deleteFiles(in: directory, expiredBefore: storage.expiryDate(remainingDays: 1))
+
+        XCTAssertEqual(try names(in: directory), ["." + recent])
+        /// the next read does not bring the deleted event back
+        XCTAssertEqual(storage.readData(in: directory).values.map(\.body), ["kept"])
+        XCTAssertEqual(try names(in: directory), [recent])
+    }
+
     func testLeftoverTemporaryFileIsRecoveredOnceReadable() throws {
         let directory = try makeDirectory()
         let storage = StorageStep()

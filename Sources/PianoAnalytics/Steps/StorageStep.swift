@@ -77,6 +77,8 @@ final class StorageStep: Step {
     // MARK: Constants
 
     private static let OfflineDataFilenamePrefix = "PianoAnalytics-Offline-File_"
+    /// A file is written under its final name with this prefix, then renamed
+    private static let TemporaryFilenamePrefix = "."
     private static let FileCounterSeparator: Character = "_"
     private static let UriField = "uri"
     private static let BodyField = "body"
@@ -169,7 +171,7 @@ final class StorageStep: Step {
             return false
         }
 
-        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent)
+        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent(StorageStep.TemporaryFilenamePrefix + url.lastPathComponent)
         do {
             try Data(encryptedData.utf8).write(to: temporaryURL)
             guard rename(temporaryURL.path, url.path) == 0 else {
@@ -255,13 +257,13 @@ final class StorageStep: Step {
     /// while one that can't be read now, e.g. before the first unlock, is tried again on the next read
     private final func recoverTemporaryFiles(in directory: URL) {
         if leftoverTemporaryFiles == nil {
-            let temporaryPrefix = "." + StorageStep.OfflineDataFilenamePrefix
+            let temporaryPrefix = StorageStep.TemporaryFilenamePrefix + StorageStep.OfflineDataFilenamePrefix
             let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
             leftoverTemporaryFiles = Set(names.filter { $0.hasPrefix(temporaryPrefix) })
         }
         for name in leftoverTemporaryFiles ?? [] {
             let file = directory.appendingPathComponent(name)
-            let finalURL = directory.appendingPathComponent(String(name.dropFirst()))
+            let finalURL = directory.appendingPathComponent(String(name.dropFirst(StorageStep.TemporaryFilenamePrefix.count)))
             switch decode(file) {
             case .unreadable where FileManager.default.fileExists(atPath: file.path):
                 continue
@@ -276,10 +278,12 @@ final class StorageStep: Step {
         }
     }
 
-    /// By file name, so that files that can't be read now are deleted too
+    /// By file name, so that files that can't be read now are deleted too, and so are leftover temporary files,
+    /// which the next read would otherwise put back
     final func deleteFiles(in directory: URL, expiredBefore limit: Date) {
+        let prefixes = [StorageStep.OfflineDataFilenamePrefix, StorageStep.TemporaryFilenamePrefix + StorageStep.OfflineDataFilenamePrefix]
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for f in files where f.lastPathComponent.starts(with: StorageStep.OfflineDataFilenamePrefix) && isExpired(f.absoluteString, limit: limit) {
+        for f in files where prefixes.contains(where: { f.lastPathComponent.hasPrefix($0) }) && isExpired(f.absoluteString, limit: limit) {
             do {
                 try FileManager.default.removeItem(at: f)
             } catch {
