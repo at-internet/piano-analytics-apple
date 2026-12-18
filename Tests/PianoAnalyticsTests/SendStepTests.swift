@@ -817,19 +817,26 @@ class SendStepTests: XCTestCase {
     func testOfflinePauseStopsEveryHost() {
         var policy = self.policy
         policy.minPause = 1
-        StubURLProtocol.reset([.status(200, [:])], delay: 0.3, offline: ["a"])
+        let names = (0..<3).map { _ in StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60)) }
+        let (a, b1, b2) = (names[0], names[1], names[2])
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3, offline: [a])
         let step = makeStep(policy: policy)
-        let model = makeModel(["a"], host: "https://one.test")
-        makeModel(["b1", "b2"], host: "https://two.test").storage.forEach { model.storage[$0] = $1 }
+        let model = makeModel([a], host: "https://one.test")
+        makeModel([b1, b2], host: "https://two.test").storage.forEach { model.storage[$0] = $1 }
         send(step, model)
 
         /// "a" finds the device offline while "b1" is being sent: "b2" waits for the end of the offline pause
-        waitUntil { self.sentFiles().contains("b2") }
+        waitUntil { self.sentFiles().contains(b2) }
         let dates = Dictionary(zip(sentFiles(), StubURLProtocol.requests.map(\.date)), uniquingKeysWith: { first, _ in first })
-        guard let b1 = dates["b1"], let b2 = dates["b2"] else {
-            return XCTFail("sent \(sentFiles())")
+        if let b1Date = dates[b1], let b2Date = dates[b2] {
+            XCTAssertGreaterThanOrEqual(b2Date.timeIntervalSince(b1Date), 0.9)
+        } else {
+            XCTFail("sent \(sentFiles())")
         }
-        XCTAssertGreaterThanOrEqual(b2.timeIntervalSince(b1), 0.9)
+
+        /// "a" is still queued and "b2" still loading: neither may reach the next test
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testServerErrorPauseDoesNotEndWithNextFlush() {
