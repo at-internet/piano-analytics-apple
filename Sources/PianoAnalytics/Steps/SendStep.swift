@@ -450,7 +450,7 @@ final class SendStep: Step {
         offline = true
         offlineID += 1
         let id = offlineID
-        sendStepWorkingQueue.asyncAfter(deadline: .now() + policy.minPause) {
+        sendStepWorkingQueue.asyncAfter(deadline: .now() + jittered(policy.minPause)) {
             if self.offline && self.offlineID == id {
                 self.offline = false
                 self.processAll()
