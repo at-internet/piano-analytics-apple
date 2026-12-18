@@ -78,6 +78,13 @@ final class StubURLProtocol: URLProtocol {
         return maxLoading
     }
 
+    /// No request is loading
+    static var isIdle: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return loading == 0
+    }
+
     private static func start(_ request: URLRequest) -> (Reply, TimeInterval) {
         lock.lock()
         defer { lock.unlock() }
@@ -235,6 +242,8 @@ class SendStepTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        /// a reply still on its way would be counted in the next test
+        waitUntil { StubURLProtocol.isIdle }
         try? FileManager.default.removeItem(at: directory)
     }
 
