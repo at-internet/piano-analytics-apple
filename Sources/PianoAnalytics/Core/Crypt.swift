@@ -129,6 +129,10 @@ final class Crypt {
             return (item as? Data).map { SymmetricKey(data: $0) }
         }
         guard status == errSecItemNotFound else {
+            if status == errSecMissingEntitlement {
+                /// as from SecItemAdd below: the entitlement can't appear while the process runs
+                keychainUnusable = true
+            }
             return nil
         }
 
