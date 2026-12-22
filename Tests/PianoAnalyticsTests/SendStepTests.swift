@@ -890,6 +890,22 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles().filter { old.contains($0) }, [old[0], old[0], old[0]])
     }
 
+    func testOldRequestsOfOtherHostsAreKept() {
+        let date = Date().addingTimeInterval(-2 * 86_400)
+        let failing = StorageStep.shared.makeFileName(date: date)
+        let other = (0..<6).map { _ in StorageStep.shared.makeFileName(date: date) }
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3, failing: [failing])
+        let step = makeStep()
+        send(step, makeModel([failing], host: "https://failing.test"))
+        send(step, makeModel(other))
+
+        /// the failing host gives up after about 0.9 s, while the other host still has old requests to send
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles().filter { $0 == failing }, [failing, failing, failing])
+        XCTAssertEqual(sentFiles().filter { $0 != failing }, other)
+        XCTAssertFalse(fileExists(failing))
+    }
+
     func testUndeliveredEventLifetimeIsConfigurable() {
         /// no attempt after the third one during the test
         var policy = self.policy
