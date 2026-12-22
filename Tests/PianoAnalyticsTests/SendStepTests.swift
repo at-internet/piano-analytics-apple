@@ -372,7 +372,7 @@ class SendStepTests: XCTestCase {
             XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .notDelivered(retryAfter: nil), "\(code)")
         }
         for code in [400, 401, 403, 404, 413] {
-            XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .dropped, "\(code)")
+            XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .rejected, "\(code)")
         }
         XCTAssertEqual(SendStep.outcome(response: http(429, ["Retry-After": "7"]), error: nil, requestStarted: true), .notDelivered(retryAfter: 7))
         XCTAssertEqual(SendStep.outcome(response: http(503, ["Retry-After": "-3"]), error: nil, requestStarted: true), .notDelivered(retryAfter: 0))
@@ -391,7 +391,7 @@ class SendStepTests: XCTestCase {
         }
         /// the request went out: the server may have processed it
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost] {
-            XCTAssertEqual(outcome(code, started: true), .dropped, "\(code)")
+            XCTAssertEqual(outcome(code, started: true), .lost, "\(code)")
         }
         /// no metrics: only errors raised before sending are retried
         for code: URLError.Code in [.cannotConnectToHost, .cannotFindHost, .dnsLookupFailed] {
@@ -399,9 +399,9 @@ class SendStepTests: XCTestCase {
         }
         XCTAssertEqual(outcome(.notConnectedToInternet, started: nil), .offline)
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .secureConnectionFailed, .cancelled] {
-            XCTAssertEqual(outcome(code, started: nil), .dropped, "\(code)")
+            XCTAssertEqual(outcome(code, started: nil), .lost, "\(code)")
         }
-        XCTAssertEqual(SendStep.outcome(response: nil, error: nil, requestStarted: nil), .dropped)
+        XCTAssertEqual(SendStep.outcome(response: nil, error: nil, requestStarted: nil), .lost)
     }
 
     // MARK: Sending
@@ -699,6 +699,76 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(step.pendingCount, 2)
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(sentFiles(), ["a", "b2"])
+    }
+
+    func testSessionIsRenewedAfterALostRequest() {
+        /// over HTTP/2 the requests that follow would go out on the connection that lost the first one
+        StubURLProtocol.reset([.failure(.timedOut), .status(200, [:])])
+        let step = makeStep()
+        let first = step.currentSession
+        send(step, makeModel(["a"]))
+        waitUntil { step.pendingCount == 0 }
+
+        send(step, makeModel(["b"]))
+        waitUntil { step.pendingCount == 0 }
+        let second = step.currentSession
+        XCTAssertFalse(second === first)
+
+        /// after an answer the connection is good
+        send(step, makeModel(["c"]))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertTrue(step.currentSession === second)
+        XCTAssertEqual(sentFiles(), ["a", "b", "c"])
+    }
+
+    func testRejectedRequestKeepsTheSession() {
+        StubURLProtocol.reset([.status(400, [:]), .status(200, [:])])
+        let step = makeStep()
+        let session = step.currentSession
+        send(step, makeModel(["a", "b"]))
+
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "b"])
+        XCTAssertTrue(step.currentSession === session)
+    }
+
+    func testLostRequestsInARowPauseTheHost() {
+        var policy = self.policy
+        policy.minPause = 1
+        policy.maxPause = 4
+        StubURLProtocol.reset([.failure(.networkConnectionLost), .failure(.networkConnectionLost), .failure(.networkConnectionLost), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        let names = ["a", "b", "c", "d", "e"]
+        send(step, makeModel(names))
+
+        /// the second loss in a row pauses the host: the requests behind it stay stored instead of being lost one by one
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        settle()
+        XCTAssertEqual(sentFiles(), ["a", "b"])
+        XCTAssertEqual(names.filter { fileExists($0) }, ["c", "d", "e"])
+
+        /// each new loss doubles the pause until a delivery
+        waitUntil(timeout: 10) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), names)
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count == 5 else {
+            return XCTFail("\(dates.count) requests")
+        }
+        XCTAssertGreaterThanOrEqual(dates[2].timeIntervalSince(dates[1]), 0.95)
+        XCTAssertGreaterThanOrEqual(dates[3].timeIntervalSince(dates[2]), 1.95)
+        XCTAssertLessThan(dates[4].timeIntervalSince(dates[3]), 0.5)
+    }
+
+    func testLostRequestsNotInARowDoNotPauseTheHost() {
+        var policy = self.policy
+        policy.minPause = 5
+        let lost = StubURLProtocol.Reply.failure(.networkConnectionLost)
+        StubURLProtocol.reset([lost, .status(200, [:]), lost, .status(400, [:]), lost, .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a", "b", "c", "d", "e", "f"]))
+
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "b", "c", "d", "e", "f"])
     }
 
     func testRequestsInARowShareAConnection() throws {
@@ -1030,6 +1100,25 @@ class SendStepTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(begin), 1)
         XCTAssertEqual(names.filter { fileExists($0) }, [])
         XCTAssertEqual(failureDates, [:])
+    }
+
+    func testHostThatKeepsLosingRequestsDoesNotKeepOldOnes() {
+        /// no attempt after the second one during the test
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.failure(.networkConnectionLost)])
+        failureDates = ["collect.test:": Date().addingTimeInterval(-1.5 * 86_400)]
+        let step = makeStep(policy: policy)
+        let old = (0..<4).map { _ in fileName(daysAgo: 2) }
+        let recent = fileName(daysAgo: 1)
+        send(step, makeModel(old + [recent]))
+
+        waitUntil { step.pendingCount == 1 }
+        XCTAssertEqual(sentFiles(), Array(old.prefix(2)))
+        XCTAssertEqual((old + [recent]).filter { fileExists($0) }, [recent])
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testRequestsCreatedAfterTheFailureAreKept() {

@@ -35,7 +35,8 @@ extension PA {
         /// Called once, before the first request. The SDK sends all requests through the returned session and never invalidates it.
         /// The session must stay valid for the lifetime of the app: creating a request on an invalidated session raises an exception.
         /// When set, `configureURLSession` is not used.
-        /// The SDK can't make this session open a new connection after an idle time, so an event sent over a connection that died meanwhile is lost.
+        /// The SDK can't make this session open a new connection, so an event sent over a connection that died is lost,
+        /// and with HTTP/2 so may be the next ones, until the session notices.
         /// Prefer `configureURLSession` when a session configuration is enough.
         public var urlSession: (() -> URLSession)? = nil
 

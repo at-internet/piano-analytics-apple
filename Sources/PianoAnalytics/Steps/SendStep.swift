@@ -63,8 +63,10 @@ final class SendStep: Step {
         case notDelivered(retryAfter: TimeInterval?)
         /// The device has no usable network: the request did not go out
         case offline
-        /// Server rejected the events, or may have processed them: never send them again
-        case dropped
+        /// Server rejected the events: it would reject them again
+        case rejected
+        /// The request started going out but got no answer: the server may have processed the events, never send them again
+        case lost
     }
 
     private final class Request {
@@ -99,7 +101,7 @@ final class SendStep: Step {
         var pending: [Request] = []
         /// A request is being sent, or waits for its next attempt
         var busy = false
-        /// A request kept failing: the queue waits before sending again. Nothing ends the pause early,
+        /// Requests kept failing: the queue waits before sending again. Nothing ends the pause early,
         /// so a new one only begins after the timer of the previous one fired
         var paused = false
         /// Pause after the next failure, reset by a delivery
@@ -108,6 +110,8 @@ final class SendStep: Step {
         var lastRequestEnd: DispatchTime?
         /// The same moment on a clock that also counts the time the device sleeps
         var lastRequestEndDate: Date?
+        /// Requests lost since the host last accepted or rejected one
+        var lostRequests = 0
         /// Date of a failure: the requests created before it have been waiting for the host at least since then.
         /// Kept in user defaults, as an app may never run for as long as undeliveredEventLifetime
         var failureDate: Date?
@@ -170,7 +174,7 @@ final class SendStep: Step {
     // MARK: Queue state, accessed on sendStepWorkingQueue only
 
     /// Shared by all requests so connections are reused. A session of the app is never invalidated,
-    /// one made by the SDK is replaced after an idle time
+    /// one made by the SDK is replaced after an idle time or a lost request
     private final lazy var session: URLSession = makeSession()
     /// By "host:port"
     private final var queues: [String: HostQueue] = [:]
@@ -214,7 +218,7 @@ final class SendStep: Step {
                 return .notDelivered(retryAfter: retryAfter(response))
             default:
                 /// other 4xx: the request itself is wrong and fails the same way every time
-                return .dropped
+                return .rejected
             }
         }
 
@@ -227,7 +231,7 @@ final class SendStep: Step {
         }
         guard notSent else {
             /// timeout, lost connection... after the request started going out: the server may have processed it
-            return .dropped
+            return .lost
         }
         if let code = code, OfflineErrors.contains(code) {
             return .offline
@@ -238,6 +242,11 @@ final class SendStep: Step {
     /// Number of requests waiting or being sent, for tests
     var pendingCount: Int {
         return sendStepWorkingQueue.sync { queues.values.reduce(0) { $0 + $1.pending.count } }
+    }
+
+    /// Session of the next request, for tests
+    var currentSession: URLSession {
+        return sendStepWorkingQueue.sync { session }
     }
 
     // MARK: Private methods
@@ -268,18 +277,22 @@ final class SendStep: Step {
     }
 
     /// A request sent over a dead connection fails as if it had gone out, so it could not be sent again.
+    /// After such a loss, HTTP/2 sends the next requests over the same connection.
     /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones.
     /// A session of the app is left as it is
     private final func renewSession(before queue: HostQueue) {
-        guard extendedConfiguration.urlSession == nil, let lastEnd = queue.lastRequestEndDate,
-              /// a negative time means that the clock was set back: the idle time is unknown
-              !(0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastEnd)) else {
+        guard extendedConfiguration.urlSession == nil, let lastEnd = queue.lastRequestEndDate else {
             return
         }
-        let idleSession = session
-        session = URLSession(configuration: idleSession.configuration)
+        /// a negative time means that the clock was set back: the idle time is unknown
+        let usedRecently = (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastEnd))
+        guard !usedRecently || queue.lostRequests > 0 else {
+            return
+        }
+        let oldSession = session
+        session = URLSession(configuration: oldSession.configuration)
         /// requests being sent to other hosts go on
-        idleSession.finishTasksAndInvalidate()
+        oldSession.finishTasksAndInvalidate()
     }
 
     private final func makeURLRequest(_ request: Request) -> URLRequest? {
@@ -431,8 +444,20 @@ final class SendStep: Step {
         switch outcome {
         case .delivered:
             queue.nextPause = policy.minPause
+            queue.lostRequests = 0
             complete(request, in: queue)
-        case .dropped:
+        case .rejected:
+            queue.lostRequests = 0
+            complete(request, in: queue)
+        case .lost:
+            queue.lostRequests += 1
+            remove(request, from: queue)
+            /// one connection may die at any time, but when a new one loses a request too,
+            /// going on would lose the requests that wait one after the other
+            if queue.lostRequests > 1 {
+                deleteOutdatedRequests(in: queue)
+                pause(queue, atLeast: 0)
+            }
             complete(request, in: queue)
         case .notDelivered(let retryAfter):
             retry(request, in: queue, after: retryAfter ?? 0) {
@@ -534,12 +559,16 @@ final class SendStep: Step {
         }
     }
 
-    private final func complete(_ request: Request, in queue: HostQueue) {
+    private final func remove(_ request: Request, from queue: HostQueue) {
         queue.pending.removeAll { $0 === request }
         queuedKeys.remove(request.key)
         if queue.pending.isEmpty {
             setFailureDate(nil, of: queue)
         }
+    }
+
+    private final func complete(_ request: Request, in queue: HostQueue) {
+        remove(request, from: queue)
         queue.busy = false
         processNext(queue)
     }
