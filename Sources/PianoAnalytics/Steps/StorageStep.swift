@@ -41,12 +41,7 @@ final class StorageStep: Step {
     }()
 
     /// Date in offline file names written by SDK versions up to 3.2, in local time
-    private final let legacyFileDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter
-    }()
+    private final let legacyFileDateFormatter: DateFormatter
 
     /// Distinguishes files created within the same millisecond
     private final let fileCounterLock = NSLock()
@@ -61,8 +56,14 @@ final class StorageStep: Step {
 
     private final let decrypt: (String) -> Crypt.Decrypted
 
-    init(decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) }) {
+    /// - Parameter legacyTimeZone: time zone of the dates in legacy file names
+    init(decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) }, legacyTimeZone: TimeZone = .autoupdatingCurrent) {
         self.decrypt = decrypt
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = legacyTimeZone
+        legacyFileDateFormatter = formatter
     }
 
     /// A stored file, as read now

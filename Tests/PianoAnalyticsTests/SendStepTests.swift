@@ -1039,11 +1039,14 @@ class StorageStepTests: XCTestCase {
 
     private let prefix = "PianoAnalytics-Offline-File_"
     private let directory = "file:///var/mobile/Documents/"
+    /// Neither UTC nor, most likely, the zone of the machine, so that reading legacy names in another zone fails
+    private let legacyTimeZone = TimeZone(identifier: "Asia/Kathmandu")!
 
     private func legacyName(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS"
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = legacyTimeZone
         return prefix + formatter.string(from: date)
     }
 
@@ -1061,40 +1064,43 @@ class StorageStepTests: XCTestCase {
     }
 
     func testFileDateIsReadFromLegacyAndCurrentNames() throws {
+        let storage = StorageStep(legacyTimeZone: legacyTimeZone)
         let date = Date(timeIntervalSince1970: 1_797_408_832.5)
         let legacy = directory + legacyName(date)
-        let current = directory + StorageStep.shared.makeFileName(date: date)
+        let current = directory + storage.makeFileName(date: date)
 
-        XCTAssertEqual(try XCTUnwrap(StorageStep.shared.fileDate(legacy)).timeIntervalSince1970, date.timeIntervalSince1970, accuracy: 0.001)
-        XCTAssertEqual(try XCTUnwrap(StorageStep.shared.fileDate(current)).timeIntervalSince1970, date.timeIntervalSince1970, accuracy: 0.001)
-        XCTAssertNil(StorageStep.shared.fileDate(directory + "other-file"))
+        XCTAssertEqual(try XCTUnwrap(storage.fileDate(legacy)).timeIntervalSince1970, date.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(storage.fileDate(current)).timeIntervalSince1970, date.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertNil(storage.fileDate(directory + "other-file"))
     }
 
     func testFilesAreOrderedByDate() {
+        let storage = StorageStep(legacyTimeZone: legacyTimeZone)
         let now = Date()
         let legacy = directory + legacyName(now.addingTimeInterval(-3600))
-        let older = directory + StorageStep.shared.makeFileName(date: now.addingTimeInterval(-7200))
-        let newest = directory + StorageStep.shared.makeFileName(date: now)
+        let older = directory + storage.makeFileName(date: now.addingTimeInterval(-7200))
+        let newest = directory + storage.makeFileName(date: now)
         let other = directory + "other-file"
 
-        XCTAssertEqual(StorageStep.shared.chronologicalOrder([newest, legacy, other, older]), [other, older, legacy, newest])
+        XCTAssertEqual(storage.chronologicalOrder([newest, legacy, other, older]), [other, older, legacy, newest])
     }
 
     func testExpiredFiles() {
+        let storage = StorageStep(legacyTimeZone: legacyTimeZone)
         let now = Date()
-        let limit = StorageStep.shared.expiryDate(remainingDays: 1)
+        let limit = storage.expiryDate(remainingDays: 1)
 
-        XCTAssertTrue(StorageStep.shared.isExpired(directory + StorageStep.shared.makeFileName(date: now.addingTimeInterval(-2 * 86_400)), limit: limit))
-        XCTAssertTrue(StorageStep.shared.isExpired(directory + legacyName(now.addingTimeInterval(-2 * 86_400)), limit: limit))
-        XCTAssertFalse(StorageStep.shared.isExpired(directory + StorageStep.shared.makeFileName(date: now), limit: limit))
-        XCTAssertTrue(StorageStep.shared.isExpired(directory + prefix + "unreadable", limit: limit))
-        XCTAssertFalse(StorageStep.shared.isExpired(directory + "other-file", limit: limit))
+        XCTAssertTrue(storage.isExpired(directory + storage.makeFileName(date: now.addingTimeInterval(-2 * 86_400)), limit: limit))
+        XCTAssertTrue(storage.isExpired(directory + legacyName(now.addingTimeInterval(-2 * 86_400)), limit: limit))
+        XCTAssertFalse(storage.isExpired(directory + storage.makeFileName(date: now), limit: limit))
+        XCTAssertTrue(storage.isExpired(directory + prefix + "unreadable", limit: limit))
+        XCTAssertFalse(storage.isExpired(directory + "other-file", limit: limit))
 
         /// deleting all offline data deletes files dated ahead too, e.g. legacy local time names after a time zone change
-        let all = StorageStep.shared.expiryDate(remainingDays: nil)
-        XCTAssertTrue(StorageStep.shared.isExpired(directory + StorageStep.shared.makeFileName(date: now.addingTimeInterval(3600)), limit: all))
-        XCTAssertTrue(StorageStep.shared.isExpired(directory + legacyName(now.addingTimeInterval(8 * 3600)), limit: all))
-        XCTAssertFalse(StorageStep.shared.isExpired(directory + "other-file", limit: all))
+        let all = storage.expiryDate(remainingDays: nil)
+        XCTAssertTrue(storage.isExpired(directory + storage.makeFileName(date: now.addingTimeInterval(3600)), limit: all))
+        XCTAssertTrue(storage.isExpired(directory + legacyName(now.addingTimeInterval(8 * 3600)), limit: all))
+        XCTAssertFalse(storage.isExpired(directory + "other-file", limit: all))
     }
 
     func testWrittenFileIsNeverSeenUnderATemporaryName() throws {
