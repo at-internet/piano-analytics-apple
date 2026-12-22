@@ -26,7 +26,8 @@
 import Foundation
 
 /// Sends stored requests over a long lived URLSession: one at a time per host, in storage order.
-/// The next request to a host waits at least `offlineSendInterval` after the end of the previous one.
+/// An event just tracked is sent as soon as the previous request to its host ends. The backlog, i.e. events stored earlier
+/// or held back by a pause, is spread out: each of its requests waits for `offlineSendInterval` after the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
 /// while the queues of other hosts go on. A request that keeps failing longer than `undeliveredEventLifetime` is deleted,
 /// and so are those waiting for a host that accepts nothing for that long.
@@ -87,14 +88,17 @@ final class SendStep: Step {
         var claimed = false
         /// Offline data was deleted: never send or store the request again
         var discarded = false
+        /// Stored by an earlier call, or held back by a pause: waits for offlineSendInterval after the previous request
+        var backlog: Bool
 
-        init(key: String, model: BuiltModel, created: Date?, userAgent: String, encryptionMode: EncryptionMode) {
+        init(key: String, model: BuiltModel, created: Date?, backlog: Bool, userAgent: String, encryptionMode: EncryptionMode) {
             self.key = key
             self.model = model
             self.host = model.uri.flatMap { URLComponents(string: $0) }.map { "\($0.host ?? ""):\($0.port.map(String.init) ?? "")" } ?? ""
             self.userAgent = userAgent
             self.encryptionMode = encryptionMode
             self.created = created
+            self.backlog = backlog
             self.failureDate = model.failureDate
         }
     }
@@ -189,7 +193,7 @@ final class SendStep: Step {
     private final var offline = false
     /// Identifies the current offline pause, so that the timer of an earlier one does not end it
     private final var offlineID = 0
-    /// Minimum idle time between two requests to a host, from offlineSendInterval
+    /// Minimum idle time before a request of the backlog, from offlineSendInterval
     private final var interval: TimeInterval = 0
 
     // MARK: Queued requests
@@ -329,7 +333,8 @@ final class SendStep: Step {
             urlComponents.queryItems = (urlComponents.queryItems ?? []) + query.map { URLQueryItem(name: $0, value: $1) }
         }
 
-        guard let url = urlComponents.url else {
+        /// without a collect domain, the request could never be delivered
+        guard let url = urlComponents.url, let host = url.host, !host.isEmpty else {
             return nil
         }
 
@@ -345,7 +350,8 @@ final class SendStep: Step {
         return urlRequest
     }
 
-    private final func enqueue(_ stored: [String: BuiltModel], conf: Configuration) {
+    /// - Parameter new: keys of the requests stored by this call
+    private final func enqueue(_ stored: [String: BuiltModel], new: Set<String>, conf: Configuration) {
         let userAgent = conf.get(ConfigurationKey.CustomUserAgent)
         let interval = Double(conf.get(ConfigurationKey.OfflineSendInterval).toInt()) / 1000
         let encryptionMode = EncryptionMode(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
@@ -356,11 +362,14 @@ final class SendStep: Step {
 
         sendStepWorkingQueue.async {
             self.interval = max(interval, 0)
+            /// a flush comes from a new event or from the app: the network may be back
+            self.endOfflinePause()
             for key in self.storage.chronologicalOrder(Array(added.keys)) {
                 guard let model = added[key] else {
                     continue
                 }
-                let request = Request(key: key, model: model, created: self.storage.fileDate(key), userAgent: userAgent, encryptionMode: encryptionMode)
+                let request = Request(key: key, model: model, created: self.storage.fileDate(key), backlog: !new.contains(key),
+                                      userAgent: userAgent, encryptionMode: encryptionMode)
                 if model.memoryOnly {
                     /// its file must not stay while it waits
                     guard self.claim(key) else {
@@ -371,8 +380,6 @@ final class SendStep: Step {
                 }
                 self.queue(for: request.host).pending.append(request)
             }
-            /// a flush comes from a new event or from the app: the network may be back
-            self.offline = false
             self.processAll()
         }
     }
@@ -432,8 +439,9 @@ final class SendStep: Step {
             return
         }
         queue.busy = true
+        let idleTime = request.backlog ? interval : 0
         /// a deadline in the past runs at once
-        sendStepWorkingQueue.asyncAfter(deadline: queue.lastRequestEnd.map { $0 + interval } ?? .now()) {
+        sendStepWorkingQueue.asyncAfter(deadline: queue.lastRequestEnd.map { $0 + idleTime } ?? .now()) {
             self.send(request, in: queue)
         }
     }
@@ -607,12 +615,13 @@ final class SendStep: Step {
 
     private final func pause(_ queue: HostQueue, retryAfter: TimeInterval?) {
         /// jittered after the cap, so that clients told to wait longer do not all come back at the cap
-        let duration = jittered(min(max(queue.nextPause, retryAfter ?? 0), policy.maxRetryAfter))
-        queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
-        if retryAfter != nil {
-            /// also holds after the app is launched again, unlike a pause the SDK chose
-            setHostDate(Date().addingTimeInterval(duration), .RetryDates, of: queue.host)
+        let asked = jittered(min(retryAfter ?? 0, policy.maxRetryAfter))
+        if asked > 0 {
+            /// also holds after the app is launched again, unlike the pause the SDK chose, which may be longer
+            setHostDate(Date().addingTimeInterval(asked), .RetryDates, of: queue.host)
         }
+        let duration = max(jittered(queue.nextPause), asked)
+        queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
         pause(queue, for: duration)
     }
 
@@ -620,6 +629,7 @@ final class SendStep: Step {
         queue.paused = true
         runOnce(after: duration) {
             queue.paused = false
+            queue.pending.forEach { $0.backlog = true }
             if self.hostDates(.RetryDates)[queue.host] != nil {
                 self.setHostDate(nil, .RetryDates, of: queue.host)
             }
@@ -633,9 +643,19 @@ final class SendStep: Step {
         let id = offlineID
         runOnce(after: jittered(policy.minPause)) {
             if self.offline && self.offlineID == id {
-                self.offline = false
+                self.endOfflinePause()
                 self.processAll()
             }
+        }
+    }
+
+    private final func endOfflinePause() {
+        guard offline else {
+            return
+        }
+        offline = false
+        queues.values.forEach { queue in
+            queue.pending.forEach { $0.backlog = true }
         }
     }
 
@@ -675,7 +695,7 @@ final class SendStep: Step {
     // MARK: Step Implementation
 
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
-        enqueue(m.storage, conf: m.configuration)
+        enqueue(m.storage, new: m.newStorageKeys, conf: m.configuration)
         return true
     }
 

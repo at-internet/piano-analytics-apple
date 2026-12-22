@@ -147,6 +147,37 @@ final class StubURLProtocol: URLProtocol {
     }
 }
 
+/// Keeps values in memory: the file of a suite stays in ~/Library/Preferences even when its domain is removed
+final class MemoryUserDefaults: UserDefaults {
+
+    private let lock = NSLock()
+    private var values: [String: Any] = [:]
+
+    init() {
+        super.init(suiteName: nil)!
+    }
+
+    override func object(forKey defaultName: String) -> Any? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[defaultName]
+    }
+
+    override func dictionary(forKey defaultName: String) -> [String: Any]? {
+        return object(forKey: defaultName) as? [String: Any]
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        values[defaultName] = value
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        set(nil, forKey: defaultName)
+    }
+}
+
 /// TCP server on localhost
 final class LocalServer {
 
@@ -252,8 +283,7 @@ final class LocalServer {
 class SendStepTests: XCTestCase {
 
     private var directory: URL!
-    private var userDefaults: UserDefaults!
-    private let suiteName = "SendStepTests-\(UUID().uuidString)"
+    private let userDefaults = MemoryUserDefaults()
 
     private let policy = SendStep.Policy(
         requestTimeout: 30,
@@ -269,21 +299,20 @@ class SendStepTests: XCTestCase {
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("SendStepTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         StubURLProtocol.reset([.status(200, [:])])
     }
 
     override func tearDownWithError() throws {
         /// a reply still on its way would be counted in the next test
         waitUntil { StubURLProtocol.isIdle }
-        userDefaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: directory)
     }
 
     // MARK: Helpers
 
     /// A step whose requests are answered by StubURLProtocol, or by the network when `stub` is false
-    private func makeStep(policy: SendStep.Policy? = nil, stub: Bool = true, _ customize: ((inout PA.ExtendedConfiguration) -> Void)? = nil) -> SendStep {
+    private func makeStep(policy: SendStep.Policy? = nil, stub: Bool = true, storage: StorageStep = .shared,
+                          _ customize: ((inout PA.ExtendedConfiguration) -> Void)? = nil) -> SendStep {
         var ec = PA.ExtendedConfiguration()
         if stub {
             ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
@@ -292,7 +321,7 @@ class SendStepTests: XCTestCase {
             ec.configureURLSession = { $0.connectionProxyDictionary = [:] }
         }
         customize?(&ec)
-        return SendStep(ec: ec, policy: policy ?? self.policy, userDefaults: userDefaults)
+        return SendStep(ec: ec, policy: policy ?? self.policy, userDefaults: userDefaults, storage: storage)
     }
 
     /// Creates one stored file per name, as StorageStep would
@@ -317,13 +346,16 @@ class SendStepTests: XCTestCase {
         return m
     }
 
-    private func send(_ step: SendStep, _ model: Model) {
+    /// - Parameter new: the files were stored by the same call, as for events just tracked
+    private func send(_ step: SendStep, _ model: Model, new: Bool = false) {
         var m = model
+        m.newStorageKeys = new ? Set(m.storage.keys) : []
         _ = step.processSendEvents(m: &m, p: nil)
     }
 
-    private func deleteOfflineData(_ step: SendStep) {
+    private func deleteOfflineData(_ step: SendStep, remaining: Int? = nil) {
         var m = Model()
+        m.storageDaysRemaining = remaining
         step.processDeleteOfflineData(m: &m)
     }
 
@@ -517,6 +549,44 @@ class SendStepTests: XCTestCase {
         }
         /// the reply to "a" takes 0.3 s, then "b" waits for the interval
         XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 0.49)
+    }
+
+    func testNewEventsDoNotWaitForTheInterval() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.05)
+        let step = makeStep()
+        let names = ["a", "b", "c", "d", "e"]
+        /// each one tracked by its own call
+        names.forEach { send(step, makeModel([$0], intervalMs: 1000), new: true) }
+
+        waitUntil(timeout: 2) { StubURLProtocol.requests.count == 5 }
+        XCTAssertEqual(sentFiles(), names)
+        XCTAssertEqual(StubURLProtocol.maxConcurrentRequests, 1)
+    }
+
+    func testEventsHeldBackByAPauseAreSpaced() {
+        for error: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet] {
+            let failure = StubURLProtocol.Reply.failure(error)
+            StubURLProtocol.reset([failure, failure, failure, .status(200, [:])])
+            let step = makeStep()
+            ["a", "b", "c"].forEach { send(step, makeModel([$0], intervalMs: 200), new: true) }
+
+            waitUntil { StubURLProtocol.requests.count == 6 }
+            let dates = StubURLProtocol.requests.map(\.date)
+            for i in 1..<dates.count {
+                XCTAssertGreaterThanOrEqual(dates[i].timeIntervalSince(dates[i - 1]), 0.19, "\(error): gap before request \(i)")
+            }
+        }
+    }
+
+    func testRequestWithoutAHostIsDropped() {
+        /// no collect domain was set when the event was built
+        let step = makeStep()
+        send(step, makeModel(["a"], host: "https://"))
+
+        waitUntil { step.pendingCount == 0 }
+        settle()
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+        XCTAssertFalse(fileExists("a"))
     }
 
     func testFileQueuedTwiceIsQueuedOnce() {
@@ -877,6 +947,36 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(retryDates, [:])
     }
 
+    func testOnlyThePauseTheServerAskedForIsKeptForTheNextLaunch() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        policy.minPause = 5
+        policy.jitter = 1...1
+        for seconds in [0, 1] {
+            StubURLProtocol.reset([.status(503, ["Retry-After": "\(seconds)"])])
+            let step = makeStep(policy: policy)
+            let host = "wait\(seconds).test"
+            let name = fileName(daysAgo: 0.1)
+            send(step, makeModel([name], host: "https://\(host)"))
+            let attempts = seconds == 0 ? 3 : 1
+            waitUntil { StubURLProtocol.requests.count == attempts }
+            waitUntil { self.failureDates["\(host):"] != nil }
+            _ = step.pendingCount
+
+            if seconds == 0 {
+                XCTAssertNil(retryDates["\(host):"])
+            } else {
+                XCTAssertEqual(retryDates["\(host):"]?.timeIntervalSinceNow ?? -.infinity, 1, accuracy: 0.5)
+            }
+            /// the running SDK keeps its own pause, which is longer
+            Thread.sleep(forTimeInterval: 1.3)
+            XCTAssertEqual(StubURLProtocol.requests.count, attempts)
+
+            deleteOfflineData(step)
+            waitUntil { step.pendingCount == 0 }
+        }
+    }
+
     func testPauseTheSDKChoseEndsWithARelaunch() {
         var policy = self.policy
         policy.minPause = 5
@@ -928,6 +1028,23 @@ class SendStepTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(dates[6].timeIntervalSince(dates[5]), 0.95)
         XCTAssertLessThan(dates[10].timeIntervalSince(dates[9]), 1.5)
         XCTAssertEqual(sentFiles(), Array(repeating: "a", count: 7) + Array(repeating: "b", count: 4))
+    }
+
+    func testPauseDoesNotGrowBeyondTheLongestOne() {
+        var policy = self.policy
+        policy.minPause = 0.3
+        policy.maxPause = 0.3
+        policy.jitter = 1...1
+        StubURLProtocol.reset(Array(repeating: .status(500, [:]), count: 9) + [.status(200, [:])])
+        send(makeStep(policy: policy), makeModel(["a"]))
+
+        waitUntil { StubURLProtocol.requests.count == 10 }
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count >= 10 else {
+            return XCTFail("only \(dates.count) requests")
+        }
+        /// the third pause would last 1.2 s
+        XCTAssertLessThan(dates[9].timeIntervalSince(dates[8]), 0.9)
     }
 
     func testRequestThatKeepsFailingDoesNotBlockTheOthers() {
@@ -1068,6 +1185,25 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "a"])
         XCTAssertFalse(fileExists("a"))
         XCTAssertFalse(fileExists("b"))
+    }
+
+    func testRequestIsWrittenBackWithTheEncryptionModeOfItsCall() {
+        /// stands for Crypt
+        let storage = StorageStep(encrypt: { data, mode in mode == .Force ? "sealed" + data : data })
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.failure(.cannotConnectToHost)])
+        let step = makeStep(policy: policy, storage: storage)
+        let name = fileName(daysAgo: 0.1)
+        let model = makeModel([name])
+        model.configuration.set(ConfigurationKey.OfflineEncryptionMode, value: EncryptionMode.Force.rawValue)
+        send(step, model)
+
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { (try? String(contentsOf: fileURL(name), encoding: .utf8))?.hasPrefix("sealed{") ?? false }
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testRequestRestoredDuringPauseIsQueuedOnce() {
@@ -1277,6 +1413,9 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual((old + recent).filter { fileExists($0) }, recent)
         /// the requests left get the whole lifetime from now on
         XCTAssertEqual(failureDates["collect.test:"]?.timeIntervalSinceNow ?? -.infinity, 0, accuracy: 5)
+        /// the deleted ones are not remembered as queued
+        send(step, makeModel([old[1]]))
+        XCTAssertEqual(step.pendingCount, 3)
 
         deleteOfflineData(step)
         waitUntil { step.pendingCount == 0 }
@@ -1324,11 +1463,14 @@ class SendStepTests: XCTestCase {
         failureDates = ["collect.test:": Date().addingTimeInterval(86_400)]
         let step = makeStep(policy: policy)
         let name = fileName(daysAgo: 2)
-        send(step, makeModel([name]))
+        let model = BuiltModel(uri: "https://collect.test/event", body: "{\"events\":[]}", chunks: nil, mustBeSaved: false)
+        XCTAssertTrue(StorageStep.shared.restoreData(model, key: fileURL(name).absoluteString, encryptionMode: .None, failureDate: Date().addingTimeInterval(86_400)))
+        send(step, readModel([name]))
 
         waitUntil { (self.failureDates["collect.test:"] ?? .distantFuture) <= Date() }
         waitUntil { fileExists(name) }
         XCTAssertEqual(step.pendingCount, 1)
+        XCTAssertLessThanOrEqual(readModel([name]).storage.values.first?.failureDate ?? .distantFuture, Date())
 
         deleteOfflineData(step)
         waitUntil { step.pendingCount == 0 }
@@ -1467,13 +1609,36 @@ class SendStepTests: XCTestCase {
         let name = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
         send(step, makeModel([name]))
         waitUntil { StubURLProtocol.requests.count == 3 }
-        waitUntil { fileExists(name) }
+        waitUntil { self.failureDates.count == 1 }
 
         deleteOfflineData(step)
         waitUntil { !fileExists(name) }
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(StubURLProtocol.requests.count, 3)
         XCTAssertFalse(fileExists(name))
+        /// nothing waits for the host any more
+        XCTAssertEqual(failureDates, [:])
+    }
+
+    func testDeleteOfflineDataKeepsRecentQueuedRequests() {
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.failure(.cannotConnectToHost)])
+        let step = makeStep(policy: policy)
+        let (old, recent) = (fileName(daysAgo: 2), fileName(daysAgo: 0.1))
+        send(step, makeModel([old, recent]))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { fileExists(old) }
+
+        deleteOfflineData(step, remaining: 1)
+        waitUntil { step.pendingCount == 1 }
+        settle()
+        XCTAssertEqual(step.pendingCount, 1)
+        XCTAssertFalse(fileExists(old))
+        XCTAssertTrue(fileExists(recent))
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testDeletedRequestKeptInMemoryIsNotSentAgain() throws {
@@ -1656,6 +1821,53 @@ class StorageStepTests: XCTestCase {
         return Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
     }
 
+    func testNewEventsAreStoredWithTheEncryptionModeOfTheirCall() throws {
+        for mode: EncryptionMode in [.Force, .None] {
+            let directory = try makeDirectory()
+            /// stands for Crypt
+            let storage = StorageStep(directory: directory, encrypt: { data, mode in mode == .None ? data : "sealed" + data })
+            var m = Model()
+            m.configuration.set(ConfigurationKey.OfflineEncryptionMode, value: mode.rawValue)
+            m.builtModel = BuiltModel(uri: "https://collect.test/event", body: nil, chunks: ["{}"], mustBeSaved: true)
+            _ = storage.processSendEvents(m: &m, p: nil)
+
+            let file = try XCTUnwrap(try names(in: directory).first)
+            let content = try String(contentsOf: directory.appendingPathComponent(file), encoding: .utf8)
+            XCTAssertTrue(content.hasPrefix(mode == .None ? "{" : "sealed{"), content)
+        }
+    }
+
+    func testDeleteOfflineDataKeepsTheRemainingDays() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep(directory: directory)
+        let recent = storage.makeFileName()
+        for name in [storage.makeFileName(date: Date().addingTimeInterval(-2 * 86_400)), recent] {
+            try Data("{}".utf8).write(to: directory.appendingPathComponent(name))
+        }
+
+        var m = Model()
+        m.storageDaysRemaining = 1
+        storage.processDeleteOfflineData(m: &m)
+        XCTAssertEqual(try names(in: directory), [recent])
+
+        m.storageDaysRemaining = nil
+        storage.processDeleteOfflineData(m: &m)
+        XCTAssertEqual(try names(in: directory), [])
+    }
+
+    func testFailedWriteLeavesNoTemporaryFile() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        let name = storage.makeFileName()
+        let file = directory.appendingPathComponent(name)
+        /// a file can't be renamed over a directory
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        let model = BuiltModel(uri: "https://collect.test/event", body: "{}", chunks: nil, mustBeSaved: false)
+
+        XCTAssertFalse(storage.restoreData(model, key: file.absoluteString, encryptionMode: .None))
+        XCTAssertEqual(try names(in: directory), [name])
+    }
+
     func testFileThatCanNeverBeReadIsDeleted() throws {
         let directory = try makeDirectory()
         /// stands for Crypt: "sealed-*" files are encrypted
@@ -1748,6 +1960,29 @@ class StorageStepTests: XCTestCase {
 
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: temporary.path)
         XCTAssertEqual(storage.readData(in: directory).values.map(\.body), ["kept"])
+        XCTAssertEqual(try names(in: directory), [name])
+    }
+
+    func testTemporaryFileOfAWriteInProgressIsLeftAlone() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
+
+        /// written after the first read: it is not a leftover, SendStep is about to rename it
+        let name = "." + storage.makeFileName()
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: directory.appendingPathComponent(name))
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
+        XCTAssertEqual(try names(in: directory), [name])
+    }
+
+    func testLeftoverTemporaryFileDoesNotReplaceTheFinalOne() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        let name = storage.makeFileName()
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"final\"}".utf8).write(to: directory.appendingPathComponent(name))
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"leftover\"}".utf8).write(to: directory.appendingPathComponent("." + name))
+
+        XCTAssertEqual(storage.readData(in: directory).values.map(\.body), ["final"])
         XCTAssertEqual(try names(in: directory), [name])
     }
 

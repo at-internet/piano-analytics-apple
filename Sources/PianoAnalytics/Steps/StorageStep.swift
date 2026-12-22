@@ -358,11 +358,10 @@ final class StorageStep: Step {
 
         /// Retrieve stored data
         m.storage = self.readData()
+        m.newStorageKeys = Set(m.storage.keys.filter { key in names.contains { key.hasSuffix($0) } })
         if storageMode == OfflineStorageMode.Never {
             /// the files other calls stored stay stored until they are delivered
-            for (key, model) in m.storage where names.contains(where: { key.hasSuffix($0) }) {
-                model.memoryOnly = true
-            }
+            m.newStorageKeys.forEach { m.storage[$0]?.memoryOnly = true }
         }
         return true
     }

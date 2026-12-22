@@ -49,6 +49,8 @@ public final class Model {
     final var user: User?
     final var userModel: UserModel?
     final var storageDaysRemaining: Int?
+    /// Keys in `storage` of the events of this call, unlike those stored earlier
+    final var newStorageKeys = Set<String>()
     /// The visitor opted out and events must not be sent any more: those recorded before are deleted
     final var deletesOfflineData = false
 
