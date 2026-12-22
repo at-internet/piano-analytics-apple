@@ -28,7 +28,7 @@ import Foundation
 /// Sends stored requests over a long lived URLSession: one at a time per host, in storage order.
 /// The next request to a host waits at least `offlineSendInterval` after the end of the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
-/// while the queues of other hosts go on; the requests of that host older than `undeliveredEventLifetime` are deleted.
+/// while the queues of other hosts go on; the requests that keep waiting for that host longer than `undeliveredEventLifetime` are deleted.
 /// While the device is offline, every queue pauses.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
@@ -94,6 +94,8 @@ final class SendStep: Step {
 
     /// Requests to one host, accessed on sendStepWorkingQueue only
     private final class HostQueue {
+        /// "host:port"
+        let host: String
         var pending: [Request] = []
         /// A request is being sent, or waits for its next attempt
         var busy = false
@@ -106,9 +108,14 @@ final class SendStep: Step {
         var lastRequestEnd: DispatchTime?
         /// The same moment on a clock that also counts the time the device sleeps
         var lastRequestEndDate: Date?
+        /// Date of a failure: the requests created before it have been waiting for the host at least since then.
+        /// Kept in user defaults, as an app may never run for as long as undeliveredEventLifetime
+        var failureDate: Date?
 
-        init(nextPause: TimeInterval) {
+        init(host: String, nextPause: TimeInterval, failureDate: Date?) {
+            self.host = host
             self.nextPause = nextPause
+            self.failureDate = failureDate
         }
     }
 
@@ -151,11 +158,13 @@ final class SendStep: Step {
 
     private final let extendedConfiguration: PA.ExtendedConfiguration
     private final let policy: Policy
+    private final let userDefaults: UserDefaults
     private final let sendStepWorkingQueue = DispatchQueue(label: "PianoSendStepWorkingQueue")
 
-    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy()) {
+    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy(), userDefaults: UserDefaults = .standard) {
         extendedConfiguration = ec
         self.policy = policy
+        self.userDefaults = userDefaults
     }
 
     // MARK: Queue state, accessed on sendStepWorkingQueue only
@@ -326,9 +335,28 @@ final class SendStep: Step {
         if let queue = queues[host] {
             return queue
         }
-        let queue = HostQueue(nextPause: policy.minPause)
+        let queue = HostQueue(host: host, nextPause: policy.minPause, failureDate: failureDates[host])
         queues[host] = queue
         return queue
+    }
+
+    /// Failure dates of the hosts with undelivered requests, by "host:port"
+    private final var failureDates: [String: Date] {
+        return userDefaults.dictionary(forKey: SendKeys.FailureDates.rawValue) as? [String: Date] ?? [:]
+    }
+
+    private final func setFailureDate(_ date: Date?, of queue: HostQueue) {
+        guard queue.failureDate != date else {
+            return
+        }
+        queue.failureDate = date
+        var dates = failureDates
+        dates[queue.host] = date
+        if dates.isEmpty {
+            userDefaults.removeObject(forKey: SendKeys.FailureDates.rawValue)
+        } else {
+            userDefaults.set(dates, forKey: SendKeys.FailureDates.rawValue)
+        }
     }
 
     private final func processAll() {
@@ -445,25 +473,34 @@ final class SendStep: Step {
         return delay * Double.random(in: policy.jitter)
     }
 
-    /// Sending to the host failed: its requests older than undeliveredEventLifetime are deleted, not only the one that failed,
-    /// so that a host that never answers does not make the storage grow forever
+    /// Sending to the host failed: its requests that have been waiting since a failure at least undeliveredEventLifetime ago are deleted,
+    /// not only the one that failed, so that a host that never answers does not make the storage grow forever.
+    /// The age of a request does not count: after a long time offline the whole backlog is old, but sending it was not tried yet
     private final func deleteOutdatedRequests(in queue: HostQueue) {
         guard let lifetime = extendedConfiguration.undeliveredEventLifetime else {
             return
         }
-        let limit = Date().addingTimeInterval(-lifetime)
-        queue.pending.removeAll { request in
-            /// a file name without a date is never outdated
-            guard let created = request.created, created < limit else {
-                return false
+        let now = Date()
+        /// a failure ahead of now means that the clock was set back: start again from now
+        if let failureDate = queue.failureDate, failureDate <= now {
+            guard now.timeIntervalSince(failureDate) >= lifetime else {
+                return
             }
-            /// the file of a request that is not being sent is still stored
-            if !request.claimed {
-                _ = claim(request.key)
+            queue.pending.removeAll { request in
+                /// a file name without a date is never outdated
+                guard let created = request.created, created <= failureDate else {
+                    return false
+                }
+                /// the file of a request that is not being sent is still stored
+                if !request.claimed {
+                    _ = claim(request.key)
+                }
+                queuedKeys.remove(request.key)
+                return true
             }
-            queuedKeys.remove(request.key)
-            return true
         }
+        /// the requests left were created after the previous failure: they have been waiting at least since this one
+        setFailureDate(queue.pending.isEmpty ? nil : now, of: queue)
     }
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place
@@ -500,6 +537,9 @@ final class SendStep: Step {
     private final func complete(_ request: Request, in queue: HostQueue) {
         queue.pending.removeAll { $0 === request }
         queuedKeys.remove(request.key)
+        if queue.pending.isEmpty {
+            setFailureDate(nil, of: queue)
+        }
         queue.busy = false
         processNext(queue)
     }

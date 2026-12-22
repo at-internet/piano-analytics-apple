@@ -252,6 +252,8 @@ final class LocalServer {
 class SendStepTests: XCTestCase {
 
     private var directory: URL!
+    private var userDefaults: UserDefaults!
+    private let suiteName = "SendStepTests-\(UUID().uuidString)"
 
     private let policy = SendStep.Policy(
         requestTimeout: 30,
@@ -267,12 +269,14 @@ class SendStepTests: XCTestCase {
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("SendStepTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         StubURLProtocol.reset([.status(200, [:])])
     }
 
     override func tearDownWithError() throws {
         /// a reply still on its way would be counted in the next test
         waitUntil { StubURLProtocol.isIdle }
+        userDefaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -288,7 +292,7 @@ class SendStepTests: XCTestCase {
             ec.configureURLSession = { $0.connectionProxyDictionary = [:] }
         }
         customize?(&ec)
-        return SendStep(ec: ec, policy: policy ?? self.policy)
+        return SendStep(ec: ec, policy: policy ?? self.policy, userDefaults: userDefaults)
     }
 
     /// Creates one stored file per name, as StorageStep would
@@ -326,6 +330,16 @@ class SendStepTests: XCTestCase {
         return StubURLProtocol.requests.compactMap {
             URLComponents(url: $0.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "file" }?.value
         }
+    }
+
+    private func fileName(daysAgo days: Double) -> String {
+        return StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-days * 86_400))
+    }
+
+    /// Failure dates stored by the send queues, by "host:port"
+    private var failureDates: [String: Date] {
+        get { userDefaults.dictionary(forKey: SendKeys.FailureDates.rawValue) as? [String: Date] ?? [:] }
+        set { userDefaults.set(newValue, forKey: SendKeys.FailureDates.rawValue) }
     }
 
     private func waitUntil(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) {
@@ -982,31 +996,120 @@ class SendStepTests: XCTestCase {
 
     // MARK: Undelivered event lifetime
 
-    func testUndeliveredRequestsOlderThanLifetimeAreDeleted() {
-        StubURLProtocol.reset([.status(503, [:])])
-        let step = makeStep()
-        let date = Date().addingTimeInterval(-2 * 86_400)
-        let old = (0..<3).map { _ in StorageStep.shared.makeFileName(date: date) }
-        let recent = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
-        send(step, makeModel(old + [recent]))
+    func testBacklogOlderThanLifetimeIsKeptAfterTheFirstFailure() {
+        var policy = self.policy
+        policy.minPause = 5
+        policy.maxRetryDelay = 0.5
+        StubURLProtocol.reset([.status(503, ["Retry-After": "1"])])
+        let step = makeStep(policy: policy)
+        /// stored during two days without network
+        let backlog = (0..<3).map { _ in fileName(daysAgo: 2) }
+        send(step, makeModel(backlog))
 
-        /// the first old request fails: every old request of its host is deleted, the recent one is stored again
-        waitUntil { StubURLProtocol.requests.count >= 6 }
-        waitUntil { fileExists(recent) }
-        XCTAssertEqual(step.pendingCount, 1)
-        XCTAssertEqual(old.filter { fileExists($0) }, [])
-        XCTAssertEqual(Array(sentFiles().prefix(6)), [old[0], old[0], old[0], recent, recent, recent])
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        waitUntil { fileExists(backlog[0]) }
+        XCTAssertEqual(step.pendingCount, 3)
+        XCTAssertEqual(backlog.filter { fileExists($0) }, backlog)
 
         deleteOfflineData(step)
         waitUntil { step.pendingCount == 0 }
-        settle()
-        XCTAssertEqual(sentFiles().filter { old.contains($0) }, [old[0], old[0], old[0]])
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+    }
+
+    func testRequestsAreDeletedOnceTheirHostFailsForLifetime() {
+        StubURLProtocol.reset([.status(503, [:])])
+        let step = makeStep { $0.undeliveredEventLifetime = 1 }
+        let names = [2, 1, 0].map { fileName(daysAgo: $0) }
+        let begin = Date()
+        send(step, makeModel(names))
+
+        /// the first failure starts the lifetime of every request, whatever its age
+        waitUntil { self.failureDates.count == 1 }
+        XCTAssertEqual(step.pendingCount, 3)
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(begin), 1)
+        XCTAssertEqual(names.filter { fileExists($0) }, [])
+        XCTAssertEqual(failureDates, [:])
+    }
+
+    func testRequestsCreatedAfterTheFailureAreKept() {
+        /// no attempt after the third one during the test
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.status(503, [:])])
+        /// the host failed three days ago, then the device was offline
+        failureDates = ["collect.test:": Date().addingTimeInterval(-3 * 86_400)]
+        let step = makeStep(policy: policy)
+        let old = [5, 4].map { fileName(daysAgo: $0) }
+        let recent = [2, 1].map { fileName(daysAgo: $0) }
+        send(step, makeModel(old + recent))
+
+        waitUntil { step.pendingCount == 2 }
+        XCTAssertEqual(sentFiles(), [old[0], old[0], old[0]])
+        XCTAssertEqual((old + recent).filter { fileExists($0) }, recent)
+        /// the requests left get the whole lifetime from now on
+        XCTAssertEqual(failureDates["collect.test:"]?.timeIntervalSinceNow ?? -.infinity, 0, accuracy: 5)
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testFailureDateSurvivesARelaunch() {
+        /// no attempt after the third one of each step during the test
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.status(503, [:])])
+        let name = fileName(daysAgo: 0)
+        let first = makeStep(policy: policy) { $0.undeliveredEventLifetime = 0.5 }
+        send(first, makeModel([name]))
+        waitUntil { self.failureDates.count == 1 }
+        waitUntil { fileExists(name) }
+        Thread.sleep(forTimeInterval: 0.6)
+
+        let second = makeStep(policy: policy) { $0.undeliveredEventLifetime = 0.5 }
+        send(second, makeModel([name]))
+        waitUntil { StubURLProtocol.requests.count == 6 }
+        waitUntil { second.pendingCount == 0 }
+        XCTAssertFalse(fileExists(name))
+
+        deleteOfflineData(first)
+        waitUntil { first.pendingCount == 0 }
+    }
+
+    func testFailureDateIsRemovedOnceEverythingIsDelivered() {
+        let error = StubURLProtocol.Reply.status(503, [:])
+        StubURLProtocol.reset([error, error, error, .status(200, [:])])
+        let step = makeStep()
+        send(step, makeModel(["a", "b"]))
+
+        waitUntil { self.failureDates.count == 1 }
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "a"])
+        XCTAssertEqual(failureDates, [:])
+    }
+
+    func testFailureDateAheadOfNowIsReplaced() {
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.status(503, [:])])
+        /// the clock was set back since the failure
+        failureDates = ["collect.test:": Date().addingTimeInterval(86_400)]
+        let step = makeStep(policy: policy)
+        let name = fileName(daysAgo: 2)
+        send(step, makeModel([name]))
+
+        waitUntil { (self.failureDates["collect.test:"] ?? .distantFuture) <= Date() }
+        waitUntil { fileExists(name) }
+        XCTAssertEqual(step.pendingCount, 1)
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testOldRequestsOfOtherHostsAreKept() {
-        let date = Date().addingTimeInterval(-2 * 86_400)
-        let failing = StorageStep.shared.makeFileName(date: date)
-        let other = (0..<6).map { _ in StorageStep.shared.makeFileName(date: date) }
+        let failing = fileName(daysAgo: 2)
+        let other = (0..<6).map { _ in fileName(daysAgo: 2) }
+        failureDates = ["failing.test:": Date().addingTimeInterval(-1.5 * 86_400), "collect.test:": Date().addingTimeInterval(-1.5 * 86_400)]
         StubURLProtocol.reset([.status(200, [:])], delay: 0.3, failing: [failing])
         let step = makeStep()
         send(step, makeModel([failing], host: "https://failing.test"))
@@ -1024,10 +1127,11 @@ class SendStepTests: XCTestCase {
         var policy = self.policy
         policy.minPause = 5
         StubURLProtocol.reset([.failure(.cannotFindHost)])
+        failureDates = ["one.test:": Date().addingTimeInterval(-40), "two.test:": Date().addingTimeInterval(-364 * 86_400)]
         let step = makeStep(policy: policy) { $0.undeliveredEventLifetime = 30 }
         let kept = makeStep(policy: policy) { $0.undeliveredEventLifetime = nil }
         let old = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
-        let older = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-365 * 86_400))
+        let older = fileName(daysAgo: 365)
         send(step, makeModel([old], host: "https://one.test"))
         send(kept, makeModel([older], host: "https://two.test"))
 
@@ -1047,8 +1151,9 @@ class SendStepTests: XCTestCase {
         var policy = self.policy
         policy.minPause = 5
         StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        failureDates = ["collect.test:": Date().addingTimeInterval(-1.5 * 86_400)]
         let step = makeStep(policy: policy)
-        let old = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-2 * 86_400))
+        let old = fileName(daysAgo: 2)
         send(step, makeModel([old]))
 
         /// it waits for the network to come back

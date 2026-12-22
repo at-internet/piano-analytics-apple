@@ -44,11 +44,13 @@ extension PA {
         /// Called once, before the first request, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
         public var configureURLSession: ((URLSessionConfiguration) -> Void)? = nil
         
-        /// How long the SDK keeps events it fails to deliver while the device is online, counted from the creation of each event, in seconds
+        /// How long the SDK keeps trying to deliver events after sending to their host failed while the device is online, in seconds
         ///
         /// Such events stay stored and are sent again later, e.g. when the server is down or a DNS filter blocks the collection domain.
-        /// Each time sending to a host fails, the stored events for that host older than this are deleted,
-        /// so that the storage does not grow forever. Events waiting for the network to come back are kept until sent.
+        /// The time counts from a failure that happened after the event was created, not from its creation,
+        /// so events stored during a long time offline are not deleted by the first failure once the network is back.
+        /// Events are deleted when sending to their host fails again after this time. If the host never answers,
+        /// they stay for up to about twice this time, so that the storage does not grow forever.
         /// `nil` keeps every event until it is delivered.
         public var undeliveredEventLifetime: TimeInterval? = 24 * 60 * 60
 

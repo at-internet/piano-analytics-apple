@@ -65,6 +65,11 @@ enum UserKeys: String, CaseIterable {
     case UserGenerationTimestamp = "PAUserGenerationTimestamp"
 }
 
+/// Delivery state of stored events, without visitor data: like the stored events, it does not depend on the privacy mode
+enum SendKeys: String, CaseIterable {
+    case FailureDates = "PASendFailureDates"
+}
+
 // MARK: Old storage keys (v2 SDK retrocompatibility)
 
 enum ATPrivacyKeys: String {
