@@ -1405,6 +1405,26 @@ class StorageStepTests: XCTestCase {
         XCTAssertEqual(try names(in: directory), [files[0], files[1]])
     }
 
+    func testRequestWrittenBackKeepsItsEncryption() throws {
+        let directory = try makeDirectory()
+        /// stands for Crypt
+        let storage = StorageStep(
+            encrypt: { data, mode in mode == .None ? data : "sealed" + data },
+            decrypt: { .data($0.hasPrefix("sealed") ? String($0.dropFirst(6)) : $0) }
+        )
+        let (sealed, plain) = (directory.appendingPathComponent(storage.makeFileName()), directory.appendingPathComponent(storage.makeFileName()))
+        try Data("sealed{\"uri\":\"https://collect.test/event\",\"body\":\"sealed\"}".utf8).write(to: sealed)
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"plain\"}".utf8).write(to: plain)
+
+        /// sent by a call whose configuration turns encryption off
+        for (key, model) in storage.readData(in: directory) {
+            XCTAssertTrue(storage.restoreData(model, key: key, encryptionMode: .None))
+        }
+
+        XCTAssertTrue(try String(contentsOf: sealed, encoding: .utf8).hasPrefix("sealed{"))
+        XCTAssertTrue(try String(contentsOf: plain, encoding: .utf8).hasPrefix("{"))
+    }
+
     func testDeleteOfflineDataDeletesFilesThatCanNotBeReadNow() throws {
         let directory = try makeDirectory()
         let storage = StorageStep(decrypt: { _ in .keyUnavailable })

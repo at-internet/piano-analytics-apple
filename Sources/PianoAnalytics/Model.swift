@@ -68,11 +68,15 @@ public final class BuiltModel {
     public final let chunks: [String]?
     final let mustBeSaved: Bool
 
-    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool) {
+    /// The file was encrypted: never write it back unencrypted
+    final let encrypted: Bool
+
+    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false) {
         self.uri = uri
         self.body = body
         self.chunks = chunks
         self.mustBeSaved = mustBeSaved
+        self.encrypted = encrypted
     }
 }
 

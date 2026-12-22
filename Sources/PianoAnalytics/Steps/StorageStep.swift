@@ -54,10 +54,14 @@ final class StorageStep: Step {
     /// Leftover temporary files not recovered yet, listed by the first read, when no write is in progress
     private final var leftoverTemporaryFiles: Set<String>?
 
+    private final let encrypt: (String, EncryptionMode) -> String?
     private final let decrypt: (String) -> Crypt.Decrypted
 
     /// - Parameter legacyTimeZone: time zone of the dates in legacy file names
-    init(decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) }, legacyTimeZone: TimeZone = .autoupdatingCurrent) {
+    init(encrypt: @escaping (String, EncryptionMode) -> String? = { Crypt.encrypt(data: $0, encryptionMode: $1) },
+         decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) },
+         legacyTimeZone: TimeZone = .autoupdatingCurrent) {
+        self.encrypt = encrypt
         self.decrypt = decrypt
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HH:mm:ss.SSS"
@@ -133,7 +137,8 @@ final class StorageStep: Step {
         return date < limit
     }
 
-    /// Writes a request back to its file, when SendStep could not deliver it
+    /// Writes a request back to its file, when SendStep could not deliver it.
+    /// Events stored encrypted stay so, whatever the mode of the call that sent them
     final func restoreData(_ builtModel: BuiltModel, key: String, encryptionMode: EncryptionMode) -> Bool {
         guard let url = URL(string: key),
               let uri = builtModel.uri,
@@ -141,7 +146,7 @@ final class StorageStep: Step {
               let jsonData = PianoAnalyticsUtils.toJSONData([StorageStep.UriField: uri, StorageStep.BodyField: body]) else {
             return false
         }
-        return writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: encryptionMode)
+        return writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: builtModel.encrypted ? .Force : encryptionMode)
     }
 
     // MARK: Private methods
@@ -169,7 +174,7 @@ final class StorageStep: Step {
     /// Writes aside under a hidden name readData ignores, then renames: SendStep writes files back while flushes read them,
     /// and the temporary file of an atomic write starts with the final name
     private final func writeData(_ builtDataJSONStr: String, to url: URL, encryptionMode: EncryptionMode) -> Bool {
-        guard let encryptedData = Crypt.encrypt(data: builtDataJSONStr, encryptionMode: encryptionMode) else {
+        guard let encryptedData = encrypt(builtDataJSONStr, encryptionMode) else {
             return false
         }
 
@@ -249,7 +254,8 @@ final class StorageStep: Step {
                 uri: map[StorageStep.UriField],
                 body: map[StorageStep.BodyField],
                 chunks: nil,
-                mustBeSaved: false
+                mustBeSaved: false,
+                encrypted: data != string
             ))
         }
     }
