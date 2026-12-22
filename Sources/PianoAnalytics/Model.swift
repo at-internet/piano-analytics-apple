@@ -49,6 +49,8 @@ public final class Model {
     final var user: User?
     final var userModel: UserModel?
     final var storageDaysRemaining: Int?
+    /// The visitor opted out and events must not be sent any more: those recorded before are deleted
+    final var deletesOfflineData = false
 
     init() {
 

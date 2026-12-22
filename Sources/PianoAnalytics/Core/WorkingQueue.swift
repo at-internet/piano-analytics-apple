@@ -48,9 +48,10 @@ final class WorkingQueue {
         ProcessingType.SendEvents: { (steps: [Step], m: inout Model, p: PianoAnalyticsWorkProtocol?) in
             for s in steps {
                 guard s.processSendEvents(m: &m, p: p) else {
-                    return
+                    break
                 }
             }
+            WorkingQueue.deleteOfflineDataAfterOptout(steps, &m)
         },
         ProcessingType.UpdateContext: { (steps: [Step], m: inout Model, _: PianoAnalyticsWorkProtocol?) in
             for s in steps {
@@ -61,6 +62,7 @@ final class WorkingQueue {
             for s in steps {
                 s.processUpdatePrivacyContext(m: &m)
             }
+            WorkingQueue.deleteOfflineDataAfterOptout(steps, &m)
         },
         ProcessingType.SendOfflineData: { (steps: [Step], m: inout Model, p: PianoAnalyticsWorkProtocol?) in
             for s in steps {
@@ -99,6 +101,15 @@ final class WorkingQueue {
             OnBeforeSendCallStep(sendStep),
             sendStep
         ])
+    }
+
+    private static func deleteOfflineDataAfterOptout(_ steps: [Step], _ m: inout Model) {
+        guard m.deletesOfflineData else {
+            return
+        }
+        for s in steps {
+            s.processDeleteOfflineData(m: &m)
+        }
     }
 
     final func getModelAsync(_ completionHandler: ((_ m: Model) -> Void)?) {

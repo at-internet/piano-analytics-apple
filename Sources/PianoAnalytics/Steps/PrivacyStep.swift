@@ -224,6 +224,11 @@ final class PrivacyStep: Step {
             ?? configurationStep.getConfigurationValue(key: ConfigurationKey.PrivacyDefaultMode)
     }
     
+    /// The configuration of a single event does not count
+    private final func isSendingForbidden(_ visitorMode: String) -> Bool {
+        return visitorMode == PA.Privacy.Mode.OptOut.Name && !configurationStep.getConfigurationValue(key: ConfigurationKey.SendEventWhenOptout).toBool()
+    }
+
     private final func getConsentsMode() -> String? {
         if PianoConsents.shared.configuration.requireConsents,
            let purpose = PianoConsents.shared.purposesByProduct.first(where: { $0.key == .PA })?.value,
@@ -425,6 +430,7 @@ final class PrivacyStep: Step {
                       (PrivacyKeys.PrivacyModeExpirationTimestamp.rawValue, Int64(Date().timeIntervalSince1970 * 1000) + Int64( storageLifetimePrivacy) * Int64(PA.Time.DayInMs)),
                       (PrivacyKeys.PrivacyVisitorConsent.rawValue, modes[visitorMode]?.visitorConsent ?? false),
                                 (PrivacyKeys.PrivacyVisitorId.rawValue, privacyModel.customVisitorId))
+            m.deletesOfflineData = isSendingForbidden(getVisitorMode())
         case .EventNames:
             if let authorizedEventNames = privacyModel.authorizedEventNames {
                 if modes[visitorMode]?.events.allowed == nil {
@@ -536,6 +542,8 @@ final class PrivacyStep: Step {
         let events = m.events.map {$0.toEventMap(context: contextProperties)}
 
         if privacyVisitorMode == PA.Privacy.Mode.OptOut.Name && !conf.get(ConfigurationKey.SendEventWhenOptout).toBool() {
+            /// the visitor may have opted out through PianoConsents, which does not tell the SDK
+            m.deletesOfflineData = isSendingForbidden(privacyVisitorMode)
             return false
         }
 

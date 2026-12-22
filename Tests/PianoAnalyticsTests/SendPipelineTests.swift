@@ -80,12 +80,12 @@ class SendPipelineTests: XCTestCase {
     }
 
     /// The part of the steps of PianoAnalytics that events go through
-    private func start(_ mode: OfflineStorageMode) {
+    private func start(_ mode: OfflineStorageMode, sendEventWhenOptout: Bool = true, minPause: TimeInterval = 5) {
         var ec = PA.ExtendedConfiguration()
         ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
         var policy = SendStep.Policy()
         policy.retryDelay = 0.01
-        policy.minPause = 5
+        policy.minPause = minPause
         sendStep = SendStep(ec: ec, policy: policy, userDefaults: userDefaults, storage: storage)
         let configuration = ConfigurationStep(configFileLocation: nil)
         queue = WorkingQueue(steps: [configuration, PrivacyStep(configuration), BuildStep(), storage, OnBeforeSendCallStep(sendStep), sendStep])
@@ -97,6 +97,7 @@ class SendPipelineTests: XCTestCase {
             .withOfflineStorageMode(mode.rawValue)
             .withOfflineEncryptionMode(EncryptionMode.None.rawValue)
             .withOfflineSendInterval(0)
+            .enableSendEventWhenOptout(sendEventWhenOptout)
             .build()
         push(.SetConfig, model)
     }
@@ -113,6 +114,12 @@ class SendPipelineTests: XCTestCase {
         let model = Model()
         model.events = [Event(name)]
         push(.SendEvents, model, callback)
+    }
+
+    private func setPrivacyMode(_ mode: String) {
+        let model = Model()
+        model.privacyModel = PrivacyModel(visitorMode: mode, updateData: .VisitorMode)
+        push(.UpdatePrivacyContext, model)
     }
 
     private func files() -> [String] {
@@ -221,5 +228,62 @@ class SendPipelineTests: XCTestCase {
         XCTAssertEqual(callback.stored.count, 2)
         waitUntil { StubURLProtocol.requests.count == 2 }
         waitUntil { sendStep.pendingCount == 0 }
+    }
+
+    // MARK: Opt-out
+
+    func testOptoutDeletesUnsentEvents() {
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        start(.Required, sendEventWhenOptout: false, minPause: 0.5)
+        track("a", Callback())
+        track("refused", Callback(false))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { files().count == 2 }
+
+        StubURLProtocol.reset([.status(200, [:])])
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+        waitUntil { sendStep.pendingCount == 0 }
+        waitUntil { files().isEmpty }
+
+        /// the end of the offline pause sends nothing
+        track("b")
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+        XCTAssertEqual(files(), [])
+    }
+
+    func testOptoutKeepsUnsentEventsWhenEventsAreStillSent() {
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        start(.Required)
+        track("a")
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { files().count == 1 }
+
+        StubURLProtocol.reset([.status(200, [:])])
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+        XCTAssertEqual(files().count, 1)
+        track("b")
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        waitUntil { sendStep.pendingCount == 0 }
+    }
+
+    func testOtherPrivacyModesKeepUnsentEvents() {
+        start(.Always, sendEventWhenOptout: false)
+        track("a")
+        for mode in [PA.Privacy.Mode.OptIn.Name, PA.Privacy.Mode.Exempt.Name, PA.Privacy.Mode.NoConsent.Name] {
+            setPrivacyMode(mode)
+            XCTAssertEqual(files().count, 1, mode)
+        }
+    }
+
+    func testEventRejectedAfterOptoutDeletesUnsentEvents() {
+        start(.Always, sendEventWhenOptout: false)
+        track("a")
+        XCTAssertEqual(files().count, 1)
+
+        /// opted out without telling the SDK, as through PianoConsents
+        UserDefaults.standard.set(PA.Privacy.Mode.OptOut.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+        track("b")
+        XCTAssertEqual(files(), [])
     }
 }

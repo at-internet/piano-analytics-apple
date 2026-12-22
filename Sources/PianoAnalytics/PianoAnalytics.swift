@@ -175,6 +175,8 @@ public final class PianoAnalytics {
 
     /// Update privacy mode
     ///
+    /// When the visitor opts out and `sendEventWhenOptout` is off, the events that are not sent yet are deleted.
+    ///
     /// - Parameter mode: a privacy visitor mode
     public final func privacySetMode(_ mode: String) {
         let privacyModel = PrivacyModel(
