@@ -727,6 +727,8 @@ class SendStepTests: XCTestCase {
     func testTimerOfAnEarlierPauseDoesNotEndTheCurrentOne() {
         var policy = self.policy
         policy.minPause = 1
+        /// with a random pause, the first timer could fire close to the end of the second pause
+        policy.jitter = 1...1
         let offline = StubURLProtocol.Reply.failure(.notConnectedToInternet)
         StubURLProtocol.reset(Array(repeating: offline, count: 6) + [.status(200, [:])])
         let step = makeStep(policy: policy)

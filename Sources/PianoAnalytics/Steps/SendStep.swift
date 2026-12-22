@@ -49,6 +49,8 @@ final class SendStep: Step {
         var minPause: TimeInterval = 30
         var maxPause: TimeInterval = 600
         var maxRetryAfter: TimeInterval = 3600
+        /// Random factor of retry delays and pauses, so that clients failed by the same outage do not come back in sync
+        var jitter: ClosedRange<Double> = 1...1.5
     }
 
     enum Outcome: Equatable {
@@ -416,9 +418,8 @@ final class SendStep: Step {
         }
     }
 
-    /// Up to 50% longer, so that clients failed by the same outage do not come back in sync
     private final func jittered(_ delay: TimeInterval) -> TimeInterval {
-        return delay * Double.random(in: 1...1.5)
+        return delay * Double.random(in: policy.jitter)
     }
 
     /// Sending to the host failed: its requests older than undeliveredEventLifetime are deleted, not only the one that failed,
