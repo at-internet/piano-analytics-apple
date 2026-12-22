@@ -79,6 +79,7 @@ final class WorkingQueue {
     init(_ extendedConfiguration: PA.ExtendedConfiguration) {
         let cs = ConfigurationStep.shared(extendedConfiguration.configFileLocation)
         let ps = PrivacyStep(cs)
+        let sendStep = SendStep.shared(extendedConfiguration)
         self.steps = [
             cs,
             VisitorIDStep.shared(ps),
@@ -91,8 +92,8 @@ final class WorkingQueue {
             ps,
             BuildStep(extendedConfiguration.jsonWritingOptions),
             StorageStep.shared,
-            OnBeforeSendCallStep.shared,
-            SendStep.shared(extendedConfiguration)
+            OnBeforeSendCallStep(sendStep),
+            sendStep
         ]
     }
 

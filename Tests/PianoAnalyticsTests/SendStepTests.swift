@@ -1409,6 +1409,23 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "a", "a", "a", "b"])
     }
 
+    // MARK: Data given to the app
+
+    func testQueuedOrSentRequestsAreNotGivenToTheApp() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3)
+        let step = makeStep()
+        let model = makeModel(["sent", "sending", "waiting"])
+        send(step, model)
+        waitUntil { self.sentFiles().contains("sending") }
+        let new = makeModel(["new"])
+        /// as read before the first request was sent
+        let read = model.storage.merging(new.storage) { first, _ in first }
+
+        XCTAssertEqual(Set(step.notQueued(read).keys), Set(new.storage.keys))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(Set(step.notQueued(read).keys), Set(new.storage.keys))
+    }
+
     // MARK: Deleting offline data
 
     func testDeleteOfflineDataDropsQueuedRequests() {

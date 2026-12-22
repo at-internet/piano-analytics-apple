@@ -182,13 +182,19 @@ final class SendStep: Step {
     private final lazy var session: URLSession = makeSession()
     /// By "host:port"
     private final var queues: [String: HostQueue] = [:]
-    private final var queuedKeys = Set<String>()
     /// The device is offline: every queue pauses until the next flush, or for a while
     private final var offline = false
     /// Identifies the current offline pause, so that the timer of an earlier one does not end it
     private final var offlineID = 0
     /// Minimum idle time between two requests to a host, from offlineSendInterval
     private final var interval: TimeInterval = 0
+
+    // MARK: Queued requests
+
+    /// Also used by the caller of the step, which must not wait for sendStepWorkingQueue: code of the app runs there, e.g. its HTTP provider
+    private final let queuedKeysLock = NSLock()
+    /// Keys of the requests handed over and not completed yet
+    private final var queuedKeys = Set<String>()
 
     // MARK: Constants
 
@@ -251,6 +257,16 @@ final class SendStep: Step {
     /// Session of the next request, for tests
     var currentSession: URLSession {
         return sendStepWorkingQueue.sync { session }
+    }
+
+    /// The stored requests that are not in a queue yet. One sent since the storage was read is in no queue any more, but its file is gone
+    final func notQueued(_ stored: [String: BuiltModel]) -> [String: BuiltModel] {
+        queuedKeysLock.lock()
+        let queued = queuedKeys
+        queuedKeysLock.unlock()
+        return stored.filter { key, _ in
+            !queued.contains(key) && URL(string: key).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        }
     }
 
     // MARK: Private methods
@@ -331,15 +347,17 @@ final class SendStep: Step {
         let interval = Double(conf.get(ConfigurationKey.OfflineSendInterval).toInt()) / 1000
         let encryptionMode = EncryptionMode(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
 
+        queuedKeysLock.lock()
+        let added = stored.filter { queuedKeys.insert($0.key).inserted }
+        queuedKeysLock.unlock()
+
         sendStepWorkingQueue.async {
             self.interval = max(interval, 0)
-            let added = stored.filter { !self.queuedKeys.contains($0.key) }
             for key in StorageStep.shared.chronologicalOrder(Array(added.keys)) {
                 guard let model = added[key] else {
                     continue
                 }
                 let request = Request(key: key, model: model, userAgent: userAgent, encryptionMode: encryptionMode)
-                self.queuedKeys.insert(key)
                 self.queue(for: request.host).pending.append(request)
             }
             /// a flush comes from a new event or from the app: the network may be back
@@ -549,7 +567,7 @@ final class SendStep: Step {
                 if !request.claimed {
                     _ = claim(request.key)
                 }
-                queuedKeys.remove(request.key)
+                forget(request.key)
                 return true
             }
         }
@@ -611,9 +629,15 @@ final class SendStep: Step {
         sendStepWorkingQueue.asyncAfter(deadline: .now() + delay, execute: run)
     }
 
+    private final func forget(_ key: String) {
+        queuedKeysLock.lock()
+        queuedKeys.remove(key)
+        queuedKeysLock.unlock()
+    }
+
     private final func remove(_ request: Request, from queue: HostQueue) {
         queue.pending.removeAll { $0 === request }
-        queuedKeys.remove(request.key)
+        forget(request.key)
         if queue.pending.isEmpty {
             setFailureDate(nil, of: queue)
         }

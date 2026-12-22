@@ -62,9 +62,10 @@ final class OnBeforeSendCallStep: Step {
 
     // MARK: Constructors
 
-    static let shared: OnBeforeSendCallStep = OnBeforeSendCallStep()
+    private final let sendStep: SendStep
 
-    private init() {
+    init(_ sendStep: SendStep) {
+        self.sendStep = sendStep
     }
 
     // MARK: Step Implementation
@@ -74,6 +75,8 @@ final class OnBeforeSendCallStep: Step {
             return true
         }
 
+        /// the app may handle what it gets by itself, but the queued requests are sent whatever it answers
+        m.storage = sendStep.notQueued(m.storage)
         return workProtocol.onBeforeSend(built: nil, stored: m.storage)
     }
 
@@ -82,6 +85,7 @@ final class OnBeforeSendCallStep: Step {
             return true
         }
 
+        m.storage = sendStep.notQueued(m.storage)
         return workProtocol.onBeforeSend(built: m.builtModel, stored: m.storage)
     }
 }

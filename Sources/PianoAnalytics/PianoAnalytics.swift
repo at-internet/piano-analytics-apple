@@ -34,10 +34,15 @@ public protocol PianoAnalyticsWorkProtocol {
     /// - Returns: boolean indicates if process have to continue
     func onBeforeBuild(model: inout Model) -> Bool
 
-    /// Called when raw data is available and customer want to override it before building
+    /// Called when built data is about to be handed over for sending
+    ///
+    /// Stored data includes the events of this call. Data handed over by an earlier call is not included:
+    /// it is sent whatever this method returns. Data not delivered before the app was launched again is included once more.
+    /// Data that is not handed over stays stored and comes with the next call. An app that sends it by itself
+    /// must delete its files, or it would be sent twice.
     ///
     /// - Parameter built: built data
-    /// - Parameter stored: stored data
+    /// - Parameter stored: stored data, by file URL
     /// - Returns: boolean indicates if process have to continue
     func onBeforeSend(built: BuiltModel?, stored: [String: BuiltModel]?) -> Bool
 }
