@@ -274,6 +274,9 @@ public final class ConfigurationBuilder {
 
     /// Allow hit sending when user is opt-out
     ///
+    /// When it is off, the events of a visitor who opted out are not sent, and those recorded before but not sent yet are deleted:
+    /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents.
+    ///
     /// - Parameter sendEventWhenOptout: allow hit sending
     /// - Returns: updated Builder instance.
     public final func enableSendEventWhenOptout(_ sendEventWhenOptout: Bool) -> ConfigurationBuilder {

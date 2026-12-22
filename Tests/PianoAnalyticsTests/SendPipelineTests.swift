@@ -23,6 +23,7 @@
 //  SOFTWARE.
 //
 
+import PianoConsents
 import XCTest
 @testable import PianoAnalytics
 
@@ -48,17 +49,15 @@ class SendPipelineTests: XCTestCase {
     }
 
     private var directory: URL!
-    private var userDefaults: UserDefaults!
-    private let suiteName = "SendPipelineTests-\(UUID().uuidString)"
+    private let userDefaults = MemoryUserDefaults()
     /// Only one per process, as file names are unique within one
     private var storage: StorageStep!
     private var queue: WorkingQueue!
     private var sendStep: SendStep!
 
     override func setUpWithError() throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("SendPipelineTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         storage = StorageStep(directory: directory)
         clearPrivacyMode()
         StubURLProtocol.reset([.status(200, [:])])
@@ -69,18 +68,20 @@ class SendPipelineTests: XCTestCase {
         waitUntil { sendStep.pendingCount == 0 }
         waitUntil { StubURLProtocol.isIdle }
         clearPrivacyMode()
-        userDefaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: directory)
     }
 
     // MARK: Helpers
 
     private func clearPrivacyMode() {
+        /// also removes the stored consents
+        PianoConsents.initialize(configuration: .init())
         PrivacyKeys.allCases.forEach { UserDefaults.standard.removeObject(forKey: $0.rawValue) }
     }
 
     /// The part of the steps of PianoAnalytics that events go through
-    private func start(_ mode: OfflineStorageMode, sendEventWhenOptout: Bool = true, minPause: TimeInterval = 5) {
+    private func start(_ mode: OfflineStorageMode, sendEventWhenOptout: Bool = true, privacyDefaultMode: String = PA.Privacy.Mode.OptIn.Name,
+                       offlineSendInterval: Int = 0, minPause: TimeInterval = 5) {
         var ec = PA.ExtendedConfiguration()
         ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
         var policy = SendStep.Policy()
@@ -96,8 +97,9 @@ class SendPipelineTests: XCTestCase {
             .withSite(1)
             .withOfflineStorageMode(mode.rawValue)
             .withOfflineEncryptionMode(EncryptionMode.None.rawValue)
-            .withOfflineSendInterval(0)
+            .withOfflineSendInterval(offlineSendInterval)
             .enableSendEventWhenOptout(sendEventWhenOptout)
+            .withPrivacyDefaultMode(privacyDefaultMode)
             .build()
         push(.SetConfig, model)
     }
@@ -195,6 +197,25 @@ class SendPipelineTests: XCTestCase {
         XCTAssertEqual(files(), [])
     }
 
+    // MARK: Interval
+
+    func testOnlyEventsStoredEarlierAreSpaced() {
+        start(.Always, offlineSendInterval: 400)
+        ["stored1", "stored2", "stored3"].forEach { track($0) }
+        start(.Required, offlineSendInterval: 400)
+        ["new1", "new2", "new3"].forEach { track($0) }
+
+        waitUntil { StubURLProtocol.requests.count == 6 }
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count == 6 else {
+            return XCTFail("\(dates.count) requests")
+        }
+        XCTAssertGreaterThanOrEqual(dates[1].timeIntervalSince(dates[0]), 0.39)
+        XCTAssertGreaterThanOrEqual(dates[2].timeIntervalSince(dates[1]), 0.39)
+        /// the new events go in their turn, without waiting for the interval
+        XCTAssertLessThan(dates[5].timeIntervalSince(dates[2]), 0.4)
+    }
+
     // MARK: Data given to the app
 
     func testStoredEventIsGivenToTheAppOnce() {
@@ -267,6 +288,19 @@ class SendPipelineTests: XCTestCase {
         waitUntil { sendStep.pendingCount == 0 }
     }
 
+    func testConfigurationOfASingleEventDeletesNothing() {
+        start(.Always)
+        track("a")
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+
+        let model = Model()
+        model.events = [Event("b")]
+        model.configuration = ConfigurationBuilder().enableSendEventWhenOptout(false).build()
+        push(.SendEvents, model)
+        /// "b" is dropped, "a" is not
+        XCTAssertEqual(files().count, 1)
+    }
+
     func testOtherPrivacyModesKeepUnsentEvents() {
         start(.Always, sendEventWhenOptout: false)
         track("a")
@@ -276,14 +310,66 @@ class SendPipelineTests: XCTestCase {
         }
     }
 
-    func testEventRejectedAfterOptoutDeletesUnsentEvents() {
+    func testOptoutThroughPianoConsentsDeletesUnsentEventsOnTheNextCall() throws {
+        PianoConsents.initialize(configuration: .init(requireConsents: true))
+        for call in ["event", "sendOfflineData"] {
+            try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+            start(.Always, sendEventWhenOptout: false)
+            track("a")
+            /// the consents take precedence over the mode of the SDK
+            setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+            XCTAssertEqual(files().count, 1, call)
+
+            try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_OUT, products: .PA)
+            if call == "event" {
+                track("b")
+            } else {
+                push(.SendOfflineData)
+            }
+            XCTAssertEqual(files(), [], call)
+            waitUntil { sendStep.pendingCount == 0 }
+            XCTAssertEqual(StubURLProtocol.requests.count, 0, call)
+        }
+    }
+
+    func testStoredEventsAreNotSentAfterAnOptoutOfAnEarlierVersion() {
         start(.Always, sendEventWhenOptout: false)
+        track("a")
+        /// up to 3.2, an opt-out left the stored events
+        UserDefaults.standard.set(PA.Privacy.Mode.OptOut.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+
+        push(.SendOfflineData)
+        XCTAssertEqual(files(), [])
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+    }
+
+    func testStoredEventsAreSentAfterOptoutWhenEventsAreStillSent() {
+        start(.Always)
+        track("a")
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+
+        push(.SendOfflineData)
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        waitUntil { sendStep.pendingCount == 0 }
+    }
+
+    func testOptoutByDefaultKeepsUnsentEvents() {
+        start(.Always, sendEventWhenOptout: false, privacyDefaultMode: PA.Privacy.Mode.OptOut.Name)
+        setPrivacyMode(PA.Privacy.Mode.OptIn.Name)
         track("a")
         XCTAssertEqual(files().count, 1)
 
-        /// opted out without telling the SDK, as through PianoConsents
-        UserDefaults.standard.set(PA.Privacy.Mode.OptOut.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+        /// the choice of the visitor can't be read, as before the first unlock: nothing is recorded, sent or deleted
+        clearPrivacyMode()
         track("b")
-        XCTAssertEqual(files(), [])
+        push(.SendOfflineData)
+        XCTAssertEqual(files().count, 1)
+        XCTAssertEqual(sendStep.pendingCount, 0)
+
+        setPrivacyMode(PA.Privacy.Mode.OptIn.Name)
+        push(.SendOfflineData)
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        waitUntil { sendStep.pendingCount == 0 }
     }
 }

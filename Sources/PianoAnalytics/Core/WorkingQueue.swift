@@ -67,9 +67,10 @@ final class WorkingQueue {
         ProcessingType.SendOfflineData: { (steps: [Step], m: inout Model, p: PianoAnalyticsWorkProtocol?) in
             for s in steps {
                 guard s.processSendOfflineData(m: &m, p: p) else {
-                    return
+                    break
                 }
             }
+            WorkingQueue.deleteOfflineDataAfterOptout(steps, &m)
         },
         ProcessingType.DeleteOfflineData: { (steps: [Step], m: inout Model, _: PianoAnalyticsWorkProtocol?) in
             for s in steps {
