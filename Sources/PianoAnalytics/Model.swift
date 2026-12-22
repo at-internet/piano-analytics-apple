@@ -70,13 +70,16 @@ public final class BuiltModel {
 
     /// The file was encrypted: never write it back unencrypted
     final let encrypted: Bool
+    /// First time SendStep gave up sending the stored request for now
+    final let failureDate: Date?
 
-    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false) {
+    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false, failureDate: Date? = nil) {
         self.uri = uri
         self.body = body
         self.chunks = chunks
         self.mustBeSaved = mustBeSaved
         self.encrypted = encrypted
+        self.failureDate = failureDate
     }
 }
 

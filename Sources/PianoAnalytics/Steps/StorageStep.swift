@@ -87,6 +87,8 @@ final class StorageStep: Step {
     private static let FileCounterSeparator: Character = "_"
     private static let UriField = "uri"
     private static let BodyField = "body"
+    /// Only in files written back by SendStep, as a UTC date like those of file names
+    private static let FailureDateField = "failed"
 
     // MARK: Package methods
 
@@ -139,11 +141,15 @@ final class StorageStep: Step {
 
     /// Writes a request back to its file, when SendStep could not deliver it.
     /// Events stored encrypted stay so, whatever the mode of the call that sent them
-    final func restoreData(_ builtModel: BuiltModel, key: String, encryptionMode: EncryptionMode) -> Bool {
+    final func restoreData(_ builtModel: BuiltModel, key: String, encryptionMode: EncryptionMode, failureDate: Date? = nil) -> Bool {
         guard let url = URL(string: key),
               let uri = builtModel.uri,
-              let body = builtModel.body,
-              let jsonData = PianoAnalyticsUtils.toJSONData([StorageStep.UriField: uri, StorageStep.BodyField: body]) else {
+              let body = builtModel.body else {
+            return false
+        }
+        var fields = [StorageStep.UriField: uri, StorageStep.BodyField: body]
+        fields[StorageStep.FailureDateField] = failureDate.map { fileDateFormatter.string(from: $0) }
+        guard let jsonData = PianoAnalyticsUtils.toJSONData(fields) else {
             return false
         }
         return writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: builtModel.encrypted ? .Force : encryptionMode)
@@ -255,7 +261,8 @@ final class StorageStep: Step {
                 body: map[StorageStep.BodyField],
                 chunks: nil,
                 mustBeSaved: false,
-                encrypted: data != string
+                encrypted: data != string,
+                failureDate: map[StorageStep.FailureDateField].flatMap { fileDateFormatter.date(from: $0) }
             ))
         }
     }

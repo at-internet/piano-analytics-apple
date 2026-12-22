@@ -308,6 +308,13 @@ class SendStepTests: XCTestCase {
         return m
     }
 
+    /// The files of the names, as StorageStep reads them after the app is launched again
+    private func readModel(_ names: [String]) -> Model {
+        let m = makeModel([])
+        m.storage = StorageStep().readData(in: directory).filter { key, _ in names.contains { key.hasSuffix($0) } }
+        return m
+    }
+
     private func send(_ step: SendStep, _ model: Model) {
         var m = model
         _ = step.processSendEvents(m: &m, p: nil)
@@ -1102,6 +1109,78 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(failureDates, [:])
     }
 
+    func testBacklogIsKeptWhenItsHostWorkedSinceTheFailure() {
+        var policy = self.policy
+        policy.minPause = 5
+        policy.maxRetryDelay = 0.5
+        /// the server asks to wait twice, a lifetime apart, and accepts requests in between
+        let wait = StubURLProtocol.Reply.status(429, ["Retry-After": "1"])
+        StubURLProtocol.reset([.status(200, [:]), wait])
+        failureDates = ["collect.test:": Date().addingTimeInterval(-1.5 * 86_400)]
+        let step = makeStep(policy: policy)
+        let backlog = (0..<5).map { _ in fileName(daysAgo: 3) }
+        send(step, makeModel(backlog))
+
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        waitUntil { fileExists(backlog[1]) }
+        XCTAssertEqual(step.pendingCount, 4)
+        XCTAssertEqual(backlog.filter { fileExists($0) }, Array(backlog.dropFirst()))
+        /// the lifetime starts again from the second failure
+        XCTAssertEqual(failureDates["collect.test:"]?.timeIntervalSinceNow ?? -.infinity, 0, accuracy: 5)
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testRequestThatKeepsFailingIsDeletedThoughItsHostWorks() {
+        let failing = fileName(daysAgo: 0)
+        StubURLProtocol.reset([.status(200, [:])], failing: [failing])
+        let step = makeStep { $0.undeliveredEventLifetime = 1 }
+        let begin = Date()
+        send(step, makeModel([failing]))
+        waitUntil { self.failureDates.count == 1 }
+
+        /// the host accepts other requests all along
+        var delivered: [String] = []
+        while step.pendingCount > 0 && Date().timeIntervalSince(begin) < 5 {
+            delivered.append(fileName(daysAgo: 0))
+            send(step, makeModel([delivered.last!]))
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        /// without deliveries, the failures of the host would end up deleting it too
+        XCTAssertLessThan(Date().timeIntervalSince(begin), 5)
+        XCTAssertFalse(fileExists(failing))
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(begin), 1)
+        XCTAssertGreaterThan(sentFiles().filter { $0 == failing }.count, 3)
+        XCTAssertEqual(sentFiles().filter { $0 != failing }, delivered)
+    }
+
+    func testFailureDateOfARequestSurvivesARelaunch() {
+        /// no attempt after the third one of each step during the test
+        var policy = self.policy
+        policy.minPause = 5
+        let failing = fileName(daysAgo: 0)
+        StubURLProtocol.reset([.status(200, [:])], failing: [failing])
+        let first = makeStep(policy: policy) { $0.undeliveredEventLifetime = 0.5 }
+        send(first, makeModel([failing]))
+        waitUntil { self.failureDates.count == 1 }
+        waitUntil { fileExists(failing) }
+        Thread.sleep(forTimeInterval: 0.6)
+
+        /// a delivery clears the failure date of the host, but not the one in the file
+        let second = makeStep(policy: policy) { $0.undeliveredEventLifetime = 0.5 }
+        send(second, makeModel(["other"]))
+        waitUntil { self.failureDates.isEmpty }
+        send(second, readModel([failing]))
+        XCTAssertEqual(second.pendingCount, 1)
+        waitUntil { second.pendingCount == 0 }
+        XCTAssertEqual(sentFiles().filter { $0 == failing }.count, 6)
+        XCTAssertFalse(fileExists(failing))
+
+        deleteOfflineData(first)
+        waitUntil { first.pendingCount == 0 }
+    }
+
     func testHostThatKeepsLosingRequestsDoesNotKeepOldOnes() {
         /// no attempt after the second one during the test
         var policy = self.policy
@@ -1494,7 +1573,7 @@ class StorageStepTests: XCTestCase {
         XCTAssertEqual(try names(in: directory), [files[0], files[1]])
     }
 
-    func testRequestWrittenBackKeepsItsEncryption() throws {
+    func testRequestWrittenBackKeepsItsEncryptionAndFailureDate() throws {
         let directory = try makeDirectory()
         /// stands for Crypt
         let storage = StorageStep(
@@ -1504,14 +1583,20 @@ class StorageStepTests: XCTestCase {
         let (sealed, plain) = (directory.appendingPathComponent(storage.makeFileName()), directory.appendingPathComponent(storage.makeFileName()))
         try Data("sealed{\"uri\":\"https://collect.test/event\",\"body\":\"sealed\"}".utf8).write(to: sealed)
         try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"plain\"}".utf8).write(to: plain)
+        let failureDate = Date(timeIntervalSince1970: 1_797_408_832.5)
 
         /// sent by a call whose configuration turns encryption off
         for (key, model) in storage.readData(in: directory) {
-            XCTAssertTrue(storage.restoreData(model, key: key, encryptionMode: .None))
+            XCTAssertNil(model.failureDate)
+            XCTAssertTrue(storage.restoreData(model, key: key, encryptionMode: .None, failureDate: failureDate))
         }
 
         XCTAssertTrue(try String(contentsOf: sealed, encoding: .utf8).hasPrefix("sealed{"))
         XCTAssertTrue(try String(contentsOf: plain, encoding: .utf8).hasPrefix("{"))
+        /// read again after the app is launched again
+        let read = StorageStep(decrypt: { .data($0.hasPrefix("sealed") ? String($0.dropFirst(6)) : $0) }).readData(in: directory)
+        XCTAssertEqual(Set(read.values.map(\.body)), ["sealed", "plain"])
+        XCTAssertEqual(read.values.map(\.failureDate), [failureDate, failureDate])
     }
 
     func testDeleteOfflineDataDeletesFilesThatCanNotBeReadNow() throws {

@@ -50,8 +50,8 @@ extension PA {
         /// Such events stay stored and are sent again later, e.g. when the server is down or a DNS filter blocks the collection domain.
         /// The time counts from a failure that happened after the event was created, not from its creation,
         /// so events stored during a long time offline are not deleted by the first failure once the network is back.
-        /// Events are deleted when sending to their host fails again after this time. If the host never answers,
-        /// they stay for up to about twice this time, so that the storage does not grow forever.
+        /// An event is deleted when sending it fails again after this time. When the host accepted nothing at all since the failure,
+        /// so are the other events waiting for it. They stay for up to about twice this time, so that the storage does not grow forever.
         /// `nil` keeps every event until it is delivered.
         public var undeliveredEventLifetime: TimeInterval? = 24 * 60 * 60
 

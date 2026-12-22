@@ -28,7 +28,8 @@ import Foundation
 /// Sends stored requests over a long lived URLSession: one at a time per host, in storage order.
 /// The next request to a host waits at least `offlineSendInterval` after the end of the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
-/// while the queues of other hosts go on; the requests that keep waiting for that host longer than `undeliveredEventLifetime` are deleted.
+/// while the queues of other hosts go on. A request that keeps failing longer than `undeliveredEventLifetime` is deleted,
+/// and so are those waiting for a host that accepts nothing for that long.
 /// While the device is offline, every queue pauses.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
@@ -78,6 +79,8 @@ final class SendStep: Step {
         let encryptionMode: EncryptionMode
         /// Creation date of the events, from the file name
         let created: Date?
+        /// First time the request was given up for now, kept in its file
+        var failureDate: Date?
         var attempt = 0
         /// The stored file is deleted, the request lives in memory only
         var claimed = false
@@ -91,6 +94,7 @@ final class SendStep: Step {
             self.userAgent = userAgent
             self.encryptionMode = encryptionMode
             self.created = StorageStep.shared.fileDate(key)
+            self.failureDate = model.failureDate
         }
     }
 
@@ -112,7 +116,7 @@ final class SendStep: Step {
         var lastRequestEndDate: Date?
         /// Requests lost since the host last accepted or rejected one
         var lostRequests = 0
-        /// Date of a failure: the requests created before it have been waiting for the host at least since then.
+        /// Date of a failure since the last delivery: the requests created before it have been waiting for the host at least since then.
         /// Kept in user defaults, as an app may never run for as long as undeliveredEventLifetime
         var failureDate: Date?
 
@@ -445,6 +449,7 @@ final class SendStep: Step {
         case .delivered:
             queue.nextPause = policy.minPause
             queue.lostRequests = 0
+            setFailureDate(nil, of: queue)
             complete(request, in: queue)
         case .rejected:
             queue.lostRequests = 0
@@ -461,7 +466,7 @@ final class SendStep: Step {
             complete(request, in: queue)
         case .notDelivered(let retryAfter):
             retry(request, in: queue, after: retryAfter ?? 0) {
-                self.deleteOutdatedRequests(in: queue)
+                self.deleteOutdatedRequests(in: queue, failed: request)
                 if queue.pending.contains(where: { $0 === request }) {
                     self.restore(request)
                     /// the requests behind it go first after the pause
@@ -498,15 +503,25 @@ final class SendStep: Step {
         return delay * Double.random(in: policy.jitter)
     }
 
-    /// Sending to the host failed: its requests that have been waiting since a failure at least undeliveredEventLifetime ago are deleted,
-    /// not only the one that failed, so that a host that never answers does not make the storage grow forever.
+    /// Sending to the host failed. A request is deleted when it already failed at least undeliveredEventLifetime ago.
+    /// When the host accepted nothing since a failure that old, so are all the requests waiting since then,
+    /// so that a host that never answers does not make the storage grow forever.
     /// The age of a request does not count: after a long time offline the whole backlog is old, but sending it was not tried yet
-    private final func deleteOutdatedRequests(in queue: HostQueue) {
+    private final func deleteOutdatedRequests(in queue: HostQueue, failed request: Request? = nil) {
         guard let lifetime = extendedConfiguration.undeliveredEventLifetime else {
             return
         }
         let now = Date()
         /// a failure ahead of now means that the clock was set back: start again from now
+        if let request = request {
+            if let failureDate = request.failureDate, failureDate <= now {
+                if now.timeIntervalSince(failureDate) >= lifetime {
+                    remove(request, from: queue)
+                }
+            } else {
+                request.failureDate = now
+            }
+        }
         if let failureDate = queue.failureDate, failureDate <= now {
             guard now.timeIntervalSince(failureDate) >= lifetime else {
                 return
@@ -530,7 +545,7 @@ final class SendStep: Step {
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place
     private final func restore(_ request: Request) {
-        if StorageStep.shared.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode) {
+        if StorageStep.shared.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode, failureDate: request.failureDate) {
             request.claimed = false
         }
     }

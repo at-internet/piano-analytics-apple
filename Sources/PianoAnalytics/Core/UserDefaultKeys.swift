@@ -67,6 +67,7 @@ enum UserKeys: String, CaseIterable {
 
 /// Delivery state of stored events, without visitor data: like the stored events, it does not depend on the privacy mode
 enum SendKeys: String, CaseIterable {
+    /// By host, a failure since its last delivery
     case FailureDates = "PASendFailureDates"
 }
 
