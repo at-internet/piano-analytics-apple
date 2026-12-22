@@ -77,7 +77,7 @@ final class Crypt {
     /// Data stored unencrypted comes back as is
     static func decrypt(data: String) -> Decrypted {
         #if canImport(CryptoKit)
-        return decrypt(data: data, key: getKey)
+        return decrypt(data: data, key: getKey, allKeys: getAllKeys)
         #else
         return .data(data)
         #endif
@@ -88,8 +88,10 @@ final class Crypt {
         return (try? AES.GCM.seal(Data(data.utf8), using: key).combined)?.base64EncodedString()
     }
 
-    /// The key is asked for only when the data is encrypted
-    static func decrypt(data: String, key: () -> SymmetricKey?) -> Decrypted {
+    /// The keys are asked for only when the data is encrypted
+    /// - Parameter key: the key new data is encrypted with
+    /// - Parameter allKeys: every stored key. An app that joins a keychain access group may find a second one there
+    static func decrypt(data: String, key: () -> SymmetricKey?, allKeys: () -> [SymmetricKey]?) -> Decrypted {
         guard let decoded = Data(base64Encoded: data),
               let sealedBox = try? AES.GCM.SealedBox(combined: decoded) else {
             return .data(data)
@@ -97,18 +99,41 @@ final class Crypt {
         guard let key = key() else {
             return .keyUnavailable
         }
-        guard let decrypted = try? AES.GCM.open(sealedBox, using: key),
-              let string = String(data: decrypted, encoding: .utf8) else {
-            /// the key is the one stored in the keychain, so no key can open it
-            return .undecryptable
+        if let string = open(sealedBox, using: key) {
+            return .data(string)
         }
-        return .data(string)
+        guard let keys = allKeys() else {
+            return .keyUnavailable
+        }
+        /// when no stored key opens it, it can never be read
+        return keys.lazy.compactMap { open(sealedBox, using: $0) }.first.map { .data($0) } ?? .undecryptable
+    }
+
+    private static func open(_ sealedBox: AES.GCM.SealedBox, using key: SymmetricKey) -> String? {
+        return (try? AES.GCM.open(sealedBox, using: key)).flatMap { String(data: $0, encoding: .utf8) }
     }
     #endif
 
     // MARK: Private methods
 
     #if canImport(CryptoKit)
+    private static var keyQuery: [CFString: Any] {
+        return [kSecClass: kSecClassGenericPassword,
+                kSecAttrAccount: Crypt.ACCOUNT,
+                kSecUseDataProtectionKeychain: true,
+                kSecReturnData: true]
+    }
+
+    /// nil when the keychain can't give them
+    private static func getAllKeys() -> [SymmetricKey]? {
+        var items: CFTypeRef?
+        let query = keyQuery.merging([kSecMatchLimit: kSecMatchLimitAll]) { _, new in new }
+        guard SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess else {
+            return nil
+        }
+        return (items as? [Data])?.map { SymmetricKey(data: $0) }
+    }
+
     /// nil when the keychain can't give a stored key: data encrypted with a key that is not stored can't be read later.
     /// The key is read each time, so that a key deleted from the keychain by the app is not used any more
     private static func getKey() -> SymmetricKey? {
@@ -118,13 +143,8 @@ final class Crypt {
             return nil
         }
 
-        let query = [kSecClass: kSecClassGenericPassword,
-                     kSecAttrAccount: Crypt.ACCOUNT,
-                     kSecUseDataProtectionKeychain: true,
-                     kSecReturnData: true] as [String: Any]
-
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let status = SecItemCopyMatching(keyQuery as CFDictionary, &item)
         if status == errSecSuccess {
             return (item as? Data).map { SymmetricKey(data: $0) }
         }
@@ -149,7 +169,7 @@ final class Crypt {
         case errSecDuplicateItem:
             /// stored meanwhile by another process sharing the keychain
             var stored: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &stored) == errSecSuccess else {
+            guard SecItemCopyMatching(keyQuery as CFDictionary, &stored) == errSecSuccess else {
                 return nil
             }
             return (stored as? Data).map { SymmetricKey(data: $0) }

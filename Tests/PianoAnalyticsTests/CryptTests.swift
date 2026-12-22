@@ -54,12 +54,24 @@ class CryptTests: XCTestCase {
         let key = SymmetricKey(size: .bits256)
         let sealed = try XCTUnwrap(Crypt.seal(data, using: key))
 
-        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { key }), .data(data))
+        let other = SymmetricKey(size: .bits256)
+
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { key }, allKeys: { XCTFail("all keys asked for"); return nil }), .data(data))
         /// the keychain can't give the key now: the data may be read later
-        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { nil }), .keyUnavailable)
-        /// the stored key is another one: the key of the data no longer exists
-        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { SymmetricKey(size: .bits256) }), .undecryptable)
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { nil }, allKeys: { nil }), .keyUnavailable)
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { other }, allKeys: { nil }), .keyUnavailable)
+        /// the app joined a keychain access group that has its own key
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { other }, allKeys: { [other, key] }), .data(data))
+        /// the stored keys are other ones: the key of the data no longer exists
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { other }, allKeys: { [other, SymmetricKey(size: .bits256)] }), .undecryptable)
         /// unencrypted data does not need the keychain
-        XCTAssertEqual(Crypt.decrypt(data: data, key: { XCTFail("key asked for"); return nil }), .data(data))
+        XCTAssertEqual(Crypt.decrypt(data: data, key: { XCTFail("key asked for"); return nil }, allKeys: { nil }), .data(data))
+    }
+
+    func testDataEncryptedByVersion32IsReadable() {
+        /// made by the encryption code of 3.2 with this key
+        let key = SymmetricKey(data: Data(0..<32))
+        let sealed = "SO/lwFDSfYEv9/aMaHPvhH2vB1v2/mfweWfvS58krDtu0XbNP9BrZyf2224K0O59/KQifYUYeuP1AHVZ5HZS9yzCE4K4c67Q63jGQd1v5nNBc5eISiq4bBI="
+        XCTAssertEqual(Crypt.decrypt(data: sealed, key: { key }, allKeys: { [key] }), .data(data))
     }
 }
