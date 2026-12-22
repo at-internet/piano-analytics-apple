@@ -349,6 +349,12 @@ class SendStepTests: XCTestCase {
         set { userDefaults.set(newValue, forKey: SendKeys.FailureDates.rawValue) }
     }
 
+    /// Ends of the pauses servers asked for, by "host:port"
+    private var retryDates: [String: Date] {
+        get { userDefaults.dictionary(forKey: SendKeys.RetryDates.rawValue) as? [String: Date] ?? [:] }
+        set { userDefaults.set(newValue, forKey: SendKeys.RetryDates.rawValue) }
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() && Date() < deadline {
@@ -845,6 +851,58 @@ class SendStepTests: XCTestCase {
             return XCTFail("only \(requests.count) requests")
         }
         XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 1.45)
+    }
+
+    func testRetryAfterHoldsAfterARelaunch() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        policy.jitter = 1...1
+        StubURLProtocol.reset([.status(503, ["Retry-After": "2"]), .status(200, [:])])
+        let first = makeStep(policy: policy)
+        send(first, makeModel(["a"]))
+        waitUntil { self.retryDates.count == 1 }
+        waitUntil { fileExists("a") }
+        let begin = Date()
+
+        /// only the host that asked for the pause waits
+        let second = makeStep(policy: policy)
+        send(second, makeModel(["other"], host: "https://other.test"))
+        send(second, makeModel(["b"]))
+        waitUntil { self.sentFiles().contains("other") }
+        waitUntil { self.sentFiles().contains("b") }
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(begin), 1.7)
+        waitUntil { first.pendingCount == 0 && second.pendingCount == 0 }
+        XCTAssertEqual(retryDates, [:])
+    }
+
+    func testPauseTheSDKChoseEndsWithARelaunch() {
+        var policy = self.policy
+        policy.minPause = 5
+        StubURLProtocol.reset([.status(503, [:]), .status(503, [:]), .status(503, [:]), .status(200, [:])])
+        let first = makeStep(policy: policy)
+        let name = fileName(daysAgo: 0.1)
+        send(first, makeModel([name]))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { self.failureDates.count == 1 }
+        XCTAssertEqual(retryDates, [:])
+
+        send(makeStep(policy: policy), makeModel(["b"]))
+        waitUntil(timeout: 1) { self.sentFiles().contains("b") }
+
+        deleteOfflineData(first)
+        waitUntil { first.pendingCount == 0 }
+    }
+
+    func testRetryDateTooFarOrPassedIsIgnored() {
+        /// farther than the longest pause: the clock was set back
+        retryDates = ["far.test:": Date().addingTimeInterval(3600), "passed.test:": Date().addingTimeInterval(-1)]
+        let step = makeStep()
+        send(step, makeModel(["a"], host: "https://far.test"))
+        send(step, makeModel(["b"], host: "https://passed.test"))
+
+        waitUntil(timeout: 1) { StubURLProtocol.requests.count == 2 }
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(retryDates, [:])
     }
 
     func testPauseGrowsUntilDelivery() {

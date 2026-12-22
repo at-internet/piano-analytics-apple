@@ -69,6 +69,8 @@ enum UserKeys: String, CaseIterable {
 enum SendKeys: String, CaseIterable {
     /// By host, a failure since its last delivery
     case FailureDates = "PASendFailureDates"
+    /// By host, the end of the pause the server asked for
+    case RetryDates = "PASendRetryDates"
 }
 
 // MARK: Old storage keys (v2 SDK retrocompatibility)

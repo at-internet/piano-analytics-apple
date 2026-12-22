@@ -352,14 +352,34 @@ final class SendStep: Step {
         if let queue = queues[host] {
             return queue
         }
-        let queue = HostQueue(host: host, nextPause: policy.minPause, failureDate: failureDates[host])
+        let queue = HostQueue(host: host, nextPause: policy.minPause, failureDate: hostDates(.FailureDates)[host])
         queues[host] = queue
+        if let retryDate = hostDates(.RetryDates)[host] {
+            /// before the app was launched again, the server asked to wait until then.
+            /// More than the longest pause means that the clock was set back
+            let remaining = retryDate.timeIntervalSinceNow
+            if remaining > 0 && remaining <= policy.maxRetryAfter * policy.jitter.upperBound {
+                pause(queue, for: remaining)
+            } else {
+                setHostDate(nil, .RetryDates, of: host)
+            }
+        }
         return queue
     }
 
-    /// Failure dates of the hosts with undelivered requests, by "host:port"
-    private final var failureDates: [String: Date] {
-        return userDefaults.dictionary(forKey: SendKeys.FailureDates.rawValue) as? [String: Date] ?? [:]
+    /// Dates kept across launches, by "host:port"
+    private final func hostDates(_ key: SendKeys) -> [String: Date] {
+        return userDefaults.dictionary(forKey: key.rawValue) as? [String: Date] ?? [:]
+    }
+
+    private final func setHostDate(_ date: Date?, _ key: SendKeys, of host: String) {
+        var dates = hostDates(key)
+        dates[host] = date
+        if dates.isEmpty {
+            userDefaults.removeObject(forKey: key.rawValue)
+        } else {
+            userDefaults.set(dates, forKey: key.rawValue)
+        }
     }
 
     private final func setFailureDate(_ date: Date?, of queue: HostQueue) {
@@ -367,13 +387,7 @@ final class SendStep: Step {
             return
         }
         queue.failureDate = date
-        var dates = failureDates
-        dates[queue.host] = date
-        if dates.isEmpty {
-            userDefaults.removeObject(forKey: SendKeys.FailureDates.rawValue)
-        } else {
-            userDefaults.set(dates, forKey: SendKeys.FailureDates.rawValue)
-        }
+        setHostDate(date, .FailureDates, of: queue.host)
     }
 
     private final func processAll() {
@@ -461,7 +475,7 @@ final class SendStep: Step {
             /// going on would lose the requests that wait one after the other
             if queue.lostRequests > 1 {
                 deleteOutdatedRequests(in: queue)
-                pause(queue, atLeast: 0)
+                pause(queue, retryAfter: nil)
             }
             complete(request, in: queue)
         case .notDelivered(let retryAfter):
@@ -473,7 +487,7 @@ final class SendStep: Step {
                     queue.pending.removeAll { $0 === request }
                     queue.pending.append(request)
                 }
-                self.pause(queue, atLeast: retryAfter ?? 0)
+                self.pause(queue, retryAfter: retryAfter)
             }
         case .offline:
             retry(request, in: queue, after: 0) {
@@ -550,14 +564,24 @@ final class SendStep: Step {
         }
     }
 
-    private final func pause(_ queue: HostQueue, atLeast minimum: TimeInterval) {
+    private final func pause(_ queue: HostQueue, retryAfter: TimeInterval?) {
         /// jittered after the cap, so that clients told to wait longer do not all come back at the cap
-        let duration = jittered(min(max(queue.nextPause, minimum), policy.maxRetryAfter))
+        let duration = jittered(min(max(queue.nextPause, retryAfter ?? 0), policy.maxRetryAfter))
         queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
+        if retryAfter != nil {
+            /// also holds after the app is launched again, unlike a pause the SDK chose
+            setHostDate(Date().addingTimeInterval(duration), .RetryDates, of: queue.host)
+        }
+        pause(queue, for: duration)
+    }
+
+    private final func pause(_ queue: HostQueue, for duration: TimeInterval) {
         queue.paused = true
-        /// wall time, as DispatchTime stops while the device sleeps
-        sendStepWorkingQueue.asyncAfter(wallDeadline: .now() + duration) {
+        runOnce(after: duration) {
             queue.paused = false
+            if self.hostDates(.RetryDates)[queue.host] != nil {
+                self.setHostDate(nil, .RetryDates, of: queue.host)
+            }
             self.processNext(queue)
         }
     }
@@ -566,12 +590,25 @@ final class SendStep: Step {
         offline = true
         offlineID += 1
         let id = offlineID
-        sendStepWorkingQueue.asyncAfter(wallDeadline: .now() + jittered(policy.minPause)) {
+        runOnce(after: jittered(policy.minPause)) {
             if self.offline && self.offlineID == id {
                 self.offline = false
                 self.processAll()
             }
         }
+    }
+
+    /// Runs the block once the delay is over on either clock: DispatchTime stops while the device sleeps, and the wall clock may be set back
+    private final func runOnce(after delay: TimeInterval, _ block: @escaping () -> Void) {
+        var done = false
+        let run = {
+            if !done {
+                done = true
+                block()
+            }
+        }
+        sendStepWorkingQueue.asyncAfter(wallDeadline: .now() + delay, execute: run)
+        sendStepWorkingQueue.asyncAfter(deadline: .now() + delay, execute: run)
     }
 
     private final func remove(_ request: Request, from queue: HostQueue) {
