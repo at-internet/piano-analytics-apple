@@ -456,7 +456,8 @@ final class SendStep: Step {
         let duration = jittered(min(max(queue.nextPause, minimum), policy.maxRetryAfter))
         queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
         queue.paused = true
-        sendStepWorkingQueue.asyncAfter(deadline: .now() + duration) {
+        /// wall time, as DispatchTime stops while the device sleeps
+        sendStepWorkingQueue.asyncAfter(wallDeadline: .now() + duration) {
             queue.paused = false
             self.processNext(queue)
         }
@@ -466,7 +467,7 @@ final class SendStep: Step {
         offline = true
         offlineID += 1
         let id = offlineID
-        sendStepWorkingQueue.asyncAfter(deadline: .now() + jittered(policy.minPause)) {
+        sendStepWorkingQueue.asyncAfter(wallDeadline: .now() + jittered(policy.minPause)) {
             if self.offline && self.offlineID == id {
                 self.offline = false
                 self.processAll()
