@@ -72,6 +72,8 @@ public final class BuiltModel {
     final let encrypted: Bool
     /// First time SendStep gave up sending the stored request for now
     final let failureDate: Date?
+    /// Built in `never` storage mode: the events may be kept in memory only once they are handed over to SendStep
+    final var memoryOnly = false
 
     init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false, failureDate: Date? = nil) {
         self.uri = uri

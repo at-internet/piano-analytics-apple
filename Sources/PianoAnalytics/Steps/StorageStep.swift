@@ -177,11 +177,13 @@ final class StorageStep: Step {
         return url
     }
 
-    private final func storeData(_ builtDataJSONStr: String, encryptionMode: EncryptionMode) {
+    /// - Returns: name of the file
+    private final func storeData(_ builtDataJSONStr: String, encryptionMode: EncryptionMode) -> String? {
         guard let documentsDirectory = self.getDocumentsDirectory() else {
-            return
+            return nil
         }
-        _ = writeData(builtDataJSONStr, to: documentsDirectory.appendingPathComponent(makeFileName()), encryptionMode: encryptionMode)
+        let name = makeFileName()
+        return writeData(builtDataJSONStr, to: documentsDirectory.appendingPathComponent(name), encryptionMode: encryptionMode) ? name : nil
     }
 
     /// Writes aside under a hidden name readData ignores, then renames: SendStep writes files back while flushes read them,
@@ -333,17 +335,19 @@ final class StorageStep: Step {
         /// REQUIREMENTS
         let conf = m.configuration
         let encryptionMode = EncryptionMode.init(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
+        let storageMode = OfflineStorageMode.init(rawValue: conf.get(ConfigurationKey.OfflineStorageMode)) ?? OfflineStorageMode.Never
+        var names: [String] = []
 
         if let builtModel = m.builtModel {
             if let chunks = builtModel.chunks {
-                chunks.forEach { chunk in
+                names = chunks.compactMap { chunk in
                     guard let jsonData = PianoAnalyticsUtils.toJSONData([
                         StorageStep.UriField: builtModel.uri,
                         StorageStep.BodyField: chunk
                     ]) else {
-                        return
+                        return nil
                     }
-                    self.storeData(String(decoding: jsonData, as: UTF8.self), encryptionMode: encryptionMode)
+                    return self.storeData(String(decoding: jsonData, as: UTF8.self), encryptionMode: encryptionMode)
                 }
             }
             
@@ -354,6 +358,12 @@ final class StorageStep: Step {
 
         /// Retrieve stored data
         m.storage = self.readData()
+        if storageMode == OfflineStorageMode.Never {
+            /// the files other calls stored stay stored until they are delivered
+            for (key, model) in m.storage where names.contains(where: { key.hasSuffix($0) }) {
+                model.memoryOnly = true
+            }
+        }
         return true
     }
 }

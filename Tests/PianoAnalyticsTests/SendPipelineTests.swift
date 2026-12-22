@@ -146,6 +146,35 @@ class SendPipelineTests: XCTestCase {
         XCTAssertEqual(files(), [])
     }
 
+    func testUndeliveredEventIsNotStoredInNeverMode() {
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        start(.Never)
+        track("event")
+
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(files(), [])
+
+        StubURLProtocol.reset([.status(200, [:])])
+        track("next")
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+    }
+
+    func testEventStoredByAnotherModeStaysStoredInNeverMode() {
+        start(.Always)
+        track("stored")
+        XCTAssertEqual(files().count, 1)
+
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        start(.Never)
+        track("event")
+        /// the next flush ends the offline pause, and the event is tried in its turn
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { files().count == 1 }
+        XCTAssertEqual(sendStep.pendingCount, 2)
+    }
+
     func testAlwaysModeSendsNothingByItself() {
         start(.Always)
         track("a")

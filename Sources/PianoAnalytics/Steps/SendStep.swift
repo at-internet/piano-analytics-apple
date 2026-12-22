@@ -33,7 +33,8 @@ import Foundation
 /// While the device is offline, every queue pauses.
 ///
 /// A request is sent at most once: its stored file is deleted right before the request goes out.
-/// It is sent again only when the server surely did not process it, and it stays in storage until then.
+/// It is sent again only when the server surely did not process it, and it stays in storage until then,
+/// except for the events of the `never` storage mode, which wait in memory only and are dropped after the last attempt.
 final class SendStep: Step {
 
     /// Timing parameters of the send queues
@@ -360,6 +361,14 @@ final class SendStep: Step {
                     continue
                 }
                 let request = Request(key: key, model: model, created: self.storage.fileDate(key), userAgent: userAgent, encryptionMode: encryptionMode)
+                if model.memoryOnly {
+                    /// its file must not stay while it waits
+                    guard self.claim(key) else {
+                        self.forget(key)
+                        continue
+                    }
+                    request.claimed = true
+                }
                 self.queue(for: request.host).pending.append(request)
             }
             /// a flush comes from a new event or from the app: the network may be back
@@ -502,16 +511,16 @@ final class SendStep: Step {
             retry(request, in: queue, after: retryAfter ?? 0) {
                 self.deleteOutdatedRequests(in: queue, failed: request)
                 if queue.pending.contains(where: { $0 === request }) {
-                    self.restore(request)
                     /// the requests behind it go first after the pause
                     queue.pending.removeAll { $0 === request }
                     queue.pending.append(request)
+                    self.keepForLater(request, in: queue)
                 }
                 self.pause(queue, retryAfter: retryAfter)
             }
         case .offline:
             retry(request, in: queue, after: 0) {
-                self.restore(request)
+                self.keepForLater(request, in: queue)
                 self.pauseWhileOffline()
             }
         }
@@ -579,8 +588,20 @@ final class SendStep: Step {
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place
     private final func restore(_ request: Request) {
+        guard !request.model.memoryOnly else {
+            return
+        }
         if storage.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode, failureDate: request.failureDate) {
             request.claimed = false
+        }
+    }
+
+    /// Stores a request until the end of a pause, or drops it when its events must not be stored
+    private final func keepForLater(_ request: Request, in queue: HostQueue) {
+        if request.model.memoryOnly {
+            remove(request, from: queue)
+        } else {
+            restore(request)
         }
     }
 

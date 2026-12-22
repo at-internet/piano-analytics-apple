@@ -296,14 +296,16 @@ class SendStepTests: XCTestCase {
     }
 
     /// Creates one stored file per name, as StorageStep would
-    private func makeModel(_ names: [String], intervalMs: Int = 0, host: String = "https://collect.test") -> Model {
+    private func makeModel(_ names: [String], intervalMs: Int = 0, host: String = "https://collect.test", memoryOnly: Bool = false) -> Model {
         let m = Model()
         m.configuration.set(ConfigurationKey.OfflineSendInterval, value: String(intervalMs))
         m.configuration.set(ConfigurationKey.OfflineEncryptionMode, value: EncryptionMode.None.rawValue)
         for name in names {
             let url = fileURL(name)
             FileManager.default.createFile(atPath: url.path, contents: Data("stored".utf8))
-            m.storage[url.absoluteString] = BuiltModel(uri: "\(host)/event?file=\(name)", body: "{\"events\":[]}", chunks: nil, mustBeSaved: false)
+            let model = BuiltModel(uri: "\(host)/event?file=\(name)", body: "{\"events\":[]}", chunks: nil, mustBeSaved: false)
+            model.memoryOnly = memoryOnly
+            m.storage[url.absoluteString] = model
         }
         return m
     }
@@ -1407,6 +1409,35 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.count, 3)
         waitUntil { StubURLProtocol.requests.count == 5 }
         XCTAssertEqual(sentFiles(), ["a", "a", "a", "a", "b"])
+    }
+
+    // MARK: Events that must not be stored
+
+    func testMemoryOnlyRequestsAreNeverStored() {
+        for error: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet] {
+            var policy = self.policy
+            policy.retryDelay = 0.2
+            policy.minPause = 1
+            let failure = StubURLProtocol.Reply.failure(error)
+            StubURLProtocol.reset([failure, failure, failure, .status(200, [:])])
+            let step = makeStep(policy: policy)
+            send(step, makeModel(["a", "b"], memoryOnly: true))
+
+            /// neither while "a" waits for its next attempt, nor during the pause
+            waitUntil { StubURLProtocol.requests.count == 1 }
+            while step.pendingCount == 2 {
+                XCTAssertFalse(fileExists("a"), "\(error)")
+                XCTAssertFalse(fileExists("b"), "\(error)")
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertFalse(fileExists("a"), "\(error)")
+            XCTAssertFalse(fileExists("b"), "\(error)")
+
+            /// "a" is dropped after its last attempt, "b" was not tried yet
+            waitUntil { step.pendingCount == 0 }
+            XCTAssertEqual(sentFiles(), ["a", "a", "a", "b"], "\(error)")
+            XCTAssertEqual(failureDates, [:], "\(error)")
+        }
     }
 
     // MARK: Data given to the app
