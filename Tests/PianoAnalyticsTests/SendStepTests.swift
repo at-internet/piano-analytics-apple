@@ -36,7 +36,9 @@ final class StubURLProtocol: URLProtocol {
     }
 
     struct Record {
+        let method: String?
         let url: URL
+        let body: String
         let timeout: TimeInterval
         let headers: [String: String]
         let date: Date
@@ -88,7 +90,8 @@ final class StubURLProtocol: URLProtocol {
     private static func start(_ request: URLRequest) -> (Reply, TimeInterval) {
         lock.lock()
         defer { lock.unlock() }
-        records.append(Record(url: request.url!, timeout: request.timeoutInterval, headers: request.allHTTPHeaderFields ?? [:], date: Date()))
+        records.append(Record(method: request.httpMethod, url: request.url!, body: body(of: request), timeout: request.timeoutInterval,
+                              headers: request.allHTTPHeaderFields ?? [:], date: Date()))
         loading += 1
         maxLoading = max(maxLoading, loading)
         let file = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "file" })?.value ?? ""
@@ -99,6 +102,21 @@ final class StubURLProtocol: URLProtocol {
             return (.status(500, [:]), delay)
         }
         return (replies.count > 1 ? replies.removeFirst() : replies[0], delay)
+    }
+
+    /// URLSession gives a protocol the body as a stream
+    private static func body(of request: URLRequest) -> String {
+        guard let stream = request.httpBodyStream else {
+            return String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 {
+            data.append(contentsOf: buffer[..<count])
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private static func end() {
@@ -195,6 +213,7 @@ final class LocalServer {
     private let lock = NSLock()
     private var connections: [NWConnection] = []
     private var received = 0
+    private var closed = 0
 
     init(_ behavior: Behavior) throws {
         let parameters = NWParameters.tcp
@@ -246,7 +265,12 @@ final class LocalServer {
             }
             self.didReceive()
             connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+                    if data == nil {
+                        self.lock.lock()
+                        self.closed += 1
+                        self.lock.unlock()
+                    }
                     connection.cancel()
                 }
             })
@@ -265,6 +289,13 @@ final class LocalServer {
         lock.lock()
         defer { lock.unlock() }
         return received
+    }
+
+    /// Connections the client closed after an answer
+    var closedConnections: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
     }
 
     var connectionCount: Int {
@@ -311,7 +342,7 @@ class SendStepTests: XCTestCase {
     // MARK: Helpers
 
     /// A step whose requests are answered by StubURLProtocol, or by the network when `stub` is false
-    private func makeStep(policy: SendStep.Policy? = nil, stub: Bool = true, storage: StorageStep = .shared,
+    private func makeStep(policy: SendStep.Policy? = nil, stub: Bool = true, storage: StorageStep = .shared, hasNetwork: Bool = false,
                           _ customize: ((inout PA.ExtendedConfiguration) -> Void)? = nil) -> SendStep {
         var ec = PA.ExtendedConfiguration()
         if stub {
@@ -321,7 +352,7 @@ class SendStepTests: XCTestCase {
             ec.configureURLSession = { $0.connectionProxyDictionary = [:] }
         }
         customize?(&ec)
-        return SendStep(ec: ec, policy: policy ?? self.policy, userDefaults: userDefaults, storage: storage)
+        return SendStep(ec: ec, policy: policy ?? self.policy, userDefaults: userDefaults, storage: storage, networkCheck: { hasNetwork })
     }
 
     /// Creates one stored file per name, as StorageStep would
@@ -449,6 +480,32 @@ class SendStepTests: XCTestCase {
             XCTAssertEqual(outcome(code, started: nil), .lost, "\(code)")
         }
         XCTAssertEqual(SendStep.outcome(response: nil, error: nil, requestStarted: nil), .lost)
+
+        /// "offline" though the app has a network: the system blocks this host only
+        func outcomeWithNetwork(_ code: URLError.Code, started: Bool?) -> SendStep.Outcome {
+            return SendStep.outcome(response: nil, error: URLError(code), requestStarted: started, hasNetwork: true)
+        }
+        XCTAssertEqual(outcomeWithNetwork(.notConnectedToInternet, started: false), .notDelivered(retryAfter: nil))
+        XCTAssertEqual(outcomeWithNetwork(.notConnectedToInternet, started: nil), .notDelivered(retryAfter: nil))
+        XCTAssertEqual(outcomeWithNetwork(.notConnectedToInternet, started: true), .lost)
+        XCTAssertEqual(outcomeWithNetwork(.dataNotAllowed, started: false), .offline)
+    }
+
+    func testDefaultTimings() {
+        let policy = SendStep.Policy()
+        XCTAssertEqual(policy.maxAttempts, 3)
+        XCTAssertEqual(policy.retryDelay, 1)
+        XCTAssertEqual(policy.maxRetryDelay, 10)
+        XCTAssertEqual(policy.minPause, 30)
+        XCTAssertEqual(policy.maxPause, 600)
+        XCTAssertEqual(policy.maxRetryAfter, 3600)
+        XCTAssertEqual(policy.maxIdleTime, 30)
+        XCTAssertEqual(policy.jitter, 1...1.5)
+        XCTAssertEqual(PA.ExtendedConfiguration().undeliveredEventLifetime, 86_400)
+
+        let configuration = SendStep(ec: PA.ExtendedConfiguration(), userDefaults: userDefaults).currentSession.configuration
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, 30)
+        XCTAssertEqual(configuration.timeoutIntervalForResource, 120)
     }
 
     // MARK: Sending
@@ -460,8 +517,27 @@ class SendStepTests: XCTestCase {
         waitUntil { StubURLProtocol.requests.count == 1 }
         settle()
         XCTAssertEqual(sentFiles(), ["a"])
+        XCTAssertEqual(StubURLProtocol.requests.map(\.method), ["POST"])
+        XCTAssertEqual(StubURLProtocol.requests.map(\.body), ["{\"events\":[]}"])
         XCTAssertFalse(fileExists("a"))
         XCTAssertEqual(step.pendingCount, 0)
+    }
+
+    func testAppKillDuringARequestDoesNotSendItAgain() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.5)
+        let step = makeStep()
+        let model = makeModel(["a"])
+        send(step, model)
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        XCTAssertFalse(StubURLProtocol.isIdle)
+        XCTAssertFalse(fileExists("a"))
+
+        /// the app is launched again before the answer
+        let next = makeStep()
+        send(next, model)
+        waitUntil { next.pendingCount == 0 }
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a"])
     }
 
     func testRequestsFollowStorageOrder() {
@@ -551,6 +627,51 @@ class SendStepTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 0.49)
     }
 
+    func testNewEventsGoBeforeTheBacklog() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.1)
+        let step = makeStep()
+        send(step, makeModel(["old1", "old2", "old3"], intervalMs: 600))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        /// "old1" is still being sent
+        send(step, makeModel(["new1"], intervalMs: 600), new: true)
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        waitUntil { StubURLProtocol.isIdle }
+        /// the backlog waits for its interval
+        let begin = Date()
+        send(step, makeModel(["new2"], intervalMs: 600), new: true)
+        send(step, makeModel(["new3"], intervalMs: 600), new: true)
+
+        waitUntil { StubURLProtocol.requests.count == 6 }
+        XCTAssertEqual(sentFiles(), ["old1", "new1", "new2", "new3", "old2", "old3"])
+        XCTAssertEqual(StubURLProtocol.maxConcurrentRequests, 1)
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count == 6 else {
+            return XCTFail("\(dates.count) requests")
+        }
+        XCTAssertLessThan(dates[2].timeIntervalSince(begin), 0.1)
+        /// new events do not hold back the backlog longer than its interval, from the end of the previous request to the start of the next
+        XCTAssertEqual(dates[4].timeIntervalSince(dates[0]), 0.7, accuracy: 0.15)
+        XCTAssertEqual(dates[5].timeIntervalSince(dates[4]), 0.7, accuracy: 0.15)
+    }
+
+    func testNewEventsAreRetriedWithoutTheInterval() {
+        StubURLProtocol.reset([.status(503, [:]), .status(200, [:])])
+        send(makeStep(), makeModel(["a"], intervalMs: 5000), new: true)
+        waitUntil(timeout: 1) { StubURLProtocol.requests.count == 2 }
+    }
+
+    func testManyDeletedFilesDoNotNestCalls() throws {
+        /// each request completes without going out
+        let model = Model()
+        for i in 0..<3000 {
+            model.storage[fileURL("missing\(i)").absoluteString] = BuiltModel(uri: "https://collect.test/event", body: "{}", chunks: nil, mustBeSaved: false)
+        }
+        let step = makeStep()
+        send(step, model)
+        waitUntil(timeout: 30) { step.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+    }
+
     func testNewEventsDoNotWaitForTheInterval() {
         StubURLProtocol.reset([.status(200, [:])], delay: 0.05)
         let step = makeStep()
@@ -572,7 +693,11 @@ class SendStepTests: XCTestCase {
 
             waitUntil { StubURLProtocol.requests.count == 6 }
             let dates = StubURLProtocol.requests.map(\.date)
-            for i in 1..<dates.count {
+            guard dates.count == 6 else {
+                return XCTFail("\(error): \(dates.count) requests")
+            }
+            /// the pause comes after the third attempt
+            for i in 3..<dates.count {
                 XCTAssertGreaterThanOrEqual(dates[i].timeIntervalSince(dates[i - 1]), 0.19, "\(error): gap before request \(i)")
             }
         }
@@ -727,6 +852,7 @@ class SendStepTests: XCTestCase {
         waitUntil { server.port != nil }
         let host = "http://127.0.0.1:\(try XCTUnwrap(server.port))"
         let step = makeStep(policy: policy, stub: false)
+        let first = step.currentSession
         send(step, makeModel(["a"], host: host))
         waitUntil { server.requests == 1 }
         waitUntil { step.pendingCount == 0 }
@@ -737,6 +863,10 @@ class SendStepTests: XCTestCase {
         waitUntil { server.requests == 2 }
         XCTAssertEqual(server.connectionCount, 2)
         waitUntil { step.pendingCount == 0 }
+        /// the first session is invalidated, not only released
+        withExtendedLifetime(first) {
+            waitUntil(timeout: 2) { server.closedConnections == 1 }
+        }
     }
 
     func testSessionRenewedAfterIdleTimeKeepsItsConfiguration() {
@@ -763,6 +893,20 @@ class SendStepTests: XCTestCase {
         lock.lock()
         XCTAssertEqual(configured, 1)
         lock.unlock()
+    }
+
+    func testIdleTimeCountsFromTheStartOfTheRequest() {
+        /// the app may be suspended during a request: its end is handled late, when the connection is long dead
+        var policy = self.policy
+        policy.maxIdleTime = 0.3
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.5)
+        let step = makeStep(policy: policy)
+        let session = step.currentSession
+        send(step, makeModel(["a", "b"]))
+
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        XCTAssertFalse(step.currentSession === session)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testRenewingTheSessionDoesNotStopOtherRequests() {
@@ -1007,6 +1151,28 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(retryDates, [:])
     }
 
+    func testRetryDelayIsDoubledAndJittered() {
+        var policy = self.policy
+        policy.retryDelay = 0.2
+        policy.minPause = 0.4
+        policy.jitter = 1.5...1.5
+        for error: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet] {
+            let failure = StubURLProtocol.Reply.failure(error)
+            StubURLProtocol.reset([failure, failure, failure, .status(200, [:])])
+            send(makeStep(policy: policy), makeModel(["a"]))
+
+            waitUntil { StubURLProtocol.requests.count == 4 }
+            let dates = StubURLProtocol.requests.map(\.date)
+            guard dates.count == 4 else {
+                return XCTFail("\(error): \(dates.count) requests")
+            }
+            /// two attempts, then the pause of the host or of the offline device
+            for (i, gap) in [0.3, 0.6, 0.6].enumerated() {
+                XCTAssertEqual(dates[i + 1].timeIntervalSince(dates[i]), gap, accuracy: 0.14, "\(error): gap \(i)")
+            }
+        }
+    }
+
     func testPauseGrowsUntilDelivery() {
         var policy = self.policy
         policy.minPause = 0.5
@@ -1159,6 +1325,21 @@ class SendStepTests: XCTestCase {
         waitUntil { StubURLProtocol.requests.count == 2 }
         settle()
         XCTAssertFalse(fileExists("a"))
+    }
+
+    func testRequestThatCanNotBeWrittenBackIsRetried() throws {
+        var policy = self.policy
+        policy.retryDelay = 0.3
+        StubURLProtocol.reset([.failure(.cannotConnectToHost), .status(200, [:])], delay: 0.2)
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"]))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+
+        /// as with a full disk
+        try FileManager.default.removeItem(at: directory)
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a"])
     }
 
     func testNotDeliveredRequestIsRestoredThenSentAfterPause() throws {
@@ -1536,6 +1717,48 @@ class SendStepTests: XCTestCase {
         waitUntil { step.pendingCount == 0 }
     }
 
+    func testHostBlockedByTheSystemIsNotTakenForAnOfflineDevice() {
+        /// "offline" for one host while the app has a network
+        let blocked = (0..<2).map { _ in fileName(daysAgo: 1) }
+        let other = fileName(daysAgo: 1)
+        StubURLProtocol.reset([.status(200, [:])], offline: Set(blocked))
+        let step = makeStep(hasNetwork: true) { $0.undeliveredEventLifetime = 1 }
+        send(step, makeModel(blocked, host: "https://blocked.test"))
+        waitUntil { self.failureDates.count == 1 }
+
+        /// other hosts do not pause, and the events do not pile up forever
+        send(step, makeModel([other]))
+        waitUntil(timeout: 0.2) { self.sentFiles().contains(other) }
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(blocked.filter { fileExists($0) }, [])
+    }
+
+    func testTheSystemTellsWhetherTheAppHasANetwork() {
+        let monitor = NWPathMonitor()
+        let updated = expectation(description: "updated")
+        updated.assertForOverFulfill = false
+        var hasNetwork = false
+        monitor.pathUpdateHandler = {
+            hasNetwork = $0.status == .satisfied
+            updated.fulfill()
+        }
+        monitor.start(queue: .main)
+        wait(for: [updated], timeout: 5)
+        monitor.cancel()
+
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        var ec = PA.ExtendedConfiguration()
+        ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
+        let step = SendStep(ec: ec, policy: policy, userDefaults: userDefaults)
+        send(step, makeModel([fileName(daysAgo: 1)]))
+        waitUntil { StubURLProtocol.requests.count >= 6 }
+        /// only a failure of the host has a date
+        XCTAssertEqual(failureDates.count, hasNetwork ? 1 : 0)
+
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
     func testServerErrorPauseDoesNotEndWithNextFlush() {
         var policy = self.policy
         policy.minPause = 1
@@ -1580,6 +1803,26 @@ class SendStepTests: XCTestCase {
             XCTAssertEqual(sentFiles(), ["a", "a", "a", "b"], "\(error)")
             XCTAssertEqual(failureDates, [:], "\(error)")
         }
+    }
+
+    func testMemoryOnlyRequestKeepsItsAttemptsAfterALongRetryAfter() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.1
+        let wait = StubURLProtocol.Reply.status(429, ["Retry-After": "1"])
+        policy.jitter = 1...1
+        policy.maxRetryAfter = 0.3
+        StubURLProtocol.reset([wait, .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"], memoryOnly: true))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a"])
+
+        /// still dropped after the last one
+        StubURLProtocol.reset([wait])
+        send(step, makeModel(["b"], memoryOnly: true))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["b", "b", "b"])
+        XCTAssertFalse(fileExists("b"))
     }
 
     // MARK: Data given to the app
@@ -1739,7 +1982,7 @@ class StorageStepTests: XCTestCase {
         let newest = directory + storage.makeFileName(date: now)
         let other = directory + "other-file"
 
-        XCTAssertEqual(storage.chronologicalOrder([newest, legacy, other, older]), [other, older, legacy, newest])
+        XCTAssertEqual(storage.chronologicalOrder([newest, legacy, other, older]).map(\.key), [other, older, legacy, newest])
     }
 
     func testExpiredFiles() {
@@ -1797,7 +2040,9 @@ class StorageStepTests: XCTestCase {
         }
 
         try write("first")
-        XCTAssertEqual(storage.readData(in: directory).values.first?.body, "first")
+        /// as SendStep holds it while it is pending
+        var pending = storage.readData(in: directory)
+        XCTAssertEqual(pending.values.first?.body, "first")
 
         /// a file does not change once written, so it is not read again
         try write("second")
@@ -1808,6 +2053,32 @@ class StorageStepTests: XCTestCase {
         XCTAssertTrue(storage.readData(in: directory).isEmpty)
         try write("second")
         XCTAssertEqual(storage.readData(in: directory).values.first?.body, "second")
+        pending = [:]
+    }
+
+    func testEventsDoNotStayInMemoryOnceTheyAreNotPending() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"{}\"}".utf8).write(to: directory.appendingPathComponent(storage.makeFileName()))
+        weak var model: BuiltModel?
+        autoreleasepool {
+            let pending = storage.readData(in: directory)
+            model = pending.values.first
+            XCTAssertNotNil(model)
+        }
+        XCTAssertNil(model)
+    }
+
+    func testStoredEventsAreLeftOutOfBackups() throws {
+        /// restoring a backup would send again the events delivered since
+        let directory = try makeDirectory()
+        let storage = StorageStep(directory: directory)
+        var m = Model()
+        m.builtModel = BuiltModel(uri: "https://collect.test/event", body: nil, chunks: ["{}"], mustBeSaved: true)
+        _ = storage.processSendEvents(m: &m, p: nil)
+
+        let file = directory.appendingPathComponent(try XCTUnwrap(try names(in: directory).first))
+        XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
     }
 
     private func makeDirectory() throws -> URL {

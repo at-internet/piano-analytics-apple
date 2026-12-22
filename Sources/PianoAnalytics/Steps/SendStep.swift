@@ -24,18 +24,20 @@
 //
 
 import Foundation
+import Network
 
-/// Sends stored requests over a long lived URLSession: one at a time per host, in storage order.
-/// An event just tracked is sent as soon as the previous request to its host ends. The backlog, i.e. events stored earlier
-/// or held back by a pause, is spread out: each of its requests waits for `offlineSendInterval` after the previous one.
+/// Sends stored requests over a long lived URLSession: one at a time per host.
+/// Events just tracked go first, one after the other. The backlog, i.e. events stored earlier or held back by a pause,
+/// follows in storage order, spread out: each of its requests waits for `offlineSendInterval` after the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
 /// while the queues of other hosts go on. A request that keeps failing longer than `undeliveredEventLifetime` is deleted,
 /// and so are those waiting for a host that accepts nothing for that long.
 /// While the device is offline, every queue pauses.
 ///
-/// A request is sent at most once: its stored file is deleted right before the request goes out.
-/// It is sent again only when the server surely did not process it, and it stays in storage until then,
-/// except for the events of the `never` storage mode, which wait in memory only and are dropped after the last attempt.
+/// The stored file of a request is deleted right before the request goes out, so that an app kill can't make it go out twice.
+/// The request is sent again, and stored until then, only when it surely never went out or when the server answered 408, 429 or 5xx.
+/// A server may have processed the events before such an answer: this is the only case that may duplicate them.
+/// The events of the `never` storage mode wait in memory only and are dropped after the last attempt.
 final class SendStep: Step {
 
     /// Timing parameters of the send queues
@@ -62,7 +64,7 @@ final class SendStep: Step {
     enum Outcome: Equatable {
         /// Server accepted the events
         case delivered
-        /// Server did not process the events, or never got them: safe to send them again
+        /// The events never went out, or the server asks to send them again with a 408, 429 or 5xx
         case notDelivered(retryAfter: TimeInterval?)
         /// The device has no usable network: the request did not go out
         case offline
@@ -88,7 +90,7 @@ final class SendStep: Step {
         var claimed = false
         /// Offline data was deleted: never send or store the request again
         var discarded = false
-        /// Stored by an earlier call, or held back by a pause: waits for offlineSendInterval after the previous request
+        /// Stored by an earlier call, or held back by a pause: goes after the new events, offlineSendInterval after the previous one
         var backlog: Bool
 
         init(key: String, model: BuiltModel, created: Date?, backlog: Bool, userAgent: String, encryptionMode: EncryptionMode) {
@@ -115,10 +117,12 @@ final class SendStep: Step {
         var paused = false
         /// Pause after the next failure, reset by a delivery
         var nextPause: TimeInterval
-        /// End of the last request that went out
-        var lastRequestEnd: DispatchTime?
-        /// The same moment on a clock that also counts the time the device sleeps
-        var lastRequestEndDate: Date?
+        /// End of the last request of the backlog
+        var lastBacklogEnd: DispatchTime?
+        /// The backlog waits for offlineSendInterval
+        var spacing = false
+        /// Start of the last request. Its end may be handled long after its connection was used, when the app was suspended meanwhile
+        var lastRequestDate: Date?
         /// Requests lost since the host last accepted or rejected one
         var lostRequests = 0
         /// Date of a failure since the last delivery: the requests created before it have been waiting for the host at least since then.
@@ -173,13 +177,21 @@ final class SendStep: Step {
     private final let policy: Policy
     private final let userDefaults: UserDefaults
     private final let storage: StorageStep
+    private final let networkCheck: (() -> Bool)?
     private final let sendStepWorkingQueue = DispatchQueue(label: "PianoSendStepWorkingQueue")
 
-    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy(), userDefaults: UserDefaults = .standard, storage: StorageStep = .shared) {
+    /// - Parameter networkCheck: tells whether the app has a usable network, by default asks the system
+    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy(), userDefaults: UserDefaults = .standard, storage: StorageStep = .shared,
+         networkCheck: (() -> Bool)? = nil) {
         extendedConfiguration = ec
         self.policy = policy
         self.userDefaults = userDefaults
         self.storage = storage
+        self.networkCheck = networkCheck
+    }
+
+    deinit {
+        pathMonitor?.cancel()
     }
 
     // MARK: Queue state, accessed on sendStepWorkingQueue only
@@ -193,8 +205,10 @@ final class SendStep: Step {
     private final var offline = false
     /// Identifies the current offline pause, so that the timer of an earlier one does not end it
     private final var offlineID = 0
-    /// Minimum idle time before a request of the backlog, from offlineSendInterval
+    /// Minimum time between two requests of the backlog, from offlineSendInterval
     private final var interval: TimeInterval = 0
+    /// Started by the first request. Updated on sendStepWorkingQueue; without a usable network until the first update
+    private final var pathMonitor: NWPathMonitor?
 
     // MARK: Queued requests
 
@@ -226,7 +240,8 @@ final class SendStep: Step {
 
     // MARK: Package methods
 
-    static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?) -> Outcome {
+    /// - Parameter hasNetwork: the app has a usable network
+    static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?, hasNetwork: Bool = false) -> Outcome {
         if let response = response as? HTTPURLResponse {
             switch response.statusCode {
             case 200...399:
@@ -251,7 +266,8 @@ final class SendStep: Step {
             return .lost
         }
         if let code = code, OfflineErrors.contains(code) {
-            return .offline
+            /// iOS also gives this error for a host it blocks as a tracker, while other hosts can be reached
+            return code == .notConnectedToInternet && hasNetwork ? .notDelivered(retryAfter: nil) : .offline
         }
         return .notDelivered(retryAfter: nil)
     }
@@ -308,11 +324,11 @@ final class SendStep: Step {
     /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones.
     /// A session of the app is left as it is
     private final func renewSession(before queue: HostQueue) {
-        guard extendedConfiguration.urlSession == nil, let lastEnd = queue.lastRequestEndDate else {
+        guard extendedConfiguration.urlSession == nil, let lastDate = queue.lastRequestDate else {
             return
         }
         /// a negative time means that the clock was set back: the idle time is unknown
-        let usedRecently = (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastEnd))
+        let usedRecently = (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastDate))
         guard !usedRecently || queue.lostRequests > 0 else {
             return
         }
@@ -364,11 +380,11 @@ final class SendStep: Step {
             self.interval = max(interval, 0)
             /// a flush comes from a new event or from the app: the network may be back
             self.endOfflinePause()
-            for key in self.storage.chronologicalOrder(Array(added.keys)) {
+            for (key, created) in self.storage.chronologicalOrder(Array(added.keys)) {
                 guard let model = added[key] else {
                     continue
                 }
-                let request = Request(key: key, model: model, created: self.storage.fileDate(key), backlog: !new.contains(key),
+                let request = Request(key: key, model: model, created: created, backlog: !new.contains(key),
                                       userAgent: userAgent, encryptionMode: encryptionMode)
                 if model.memoryOnly {
                     /// its file must not stay while it waits
@@ -431,19 +447,36 @@ final class SendStep: Step {
     }
 
     private final func processNext(_ queue: HostQueue) {
-        guard !queue.busy else {
+        guard !queue.busy, let request = nextRequest(in: queue) else {
             return
         }
-        /// a discarded request completes without going out, so it does not wait for a pause to end
-        guard let request = queue.pending.first(where: { $0.discarded }) ?? (queue.paused || offline ? nil : queue.pending.first) else {
+        if request.backlog && !request.discarded, let earliest = queue.lastBacklogEnd.map({ $0 + interval }), earliest > .now() {
+            /// the queue is not busy meanwhile, so that an event just tracked goes out at once
+            if !queue.spacing {
+                queue.spacing = true
+                sendStepWorkingQueue.asyncAfter(deadline: earliest) {
+                    queue.spacing = false
+                    self.processNext(queue)
+                }
+            }
             return
         }
         queue.busy = true
-        let idleTime = request.backlog ? interval : 0
-        /// a deadline in the past runs at once
-        sendStepWorkingQueue.asyncAfter(deadline: queue.lastRequestEnd.map { $0 + idleTime } ?? .now()) {
+        /// calls would nest otherwise, as a request may complete without going out
+        sendStepWorkingQueue.async {
             self.send(request, in: queue)
         }
+    }
+
+    private final func nextRequest(in queue: HostQueue) -> Request? {
+        /// a discarded request completes without going out, so it does not wait for a pause to end
+        if let discarded = queue.pending.first(where: { $0.discarded }) {
+            return discarded
+        }
+        if queue.paused || offline {
+            return nil
+        }
+        return queue.pending.first { !$0.backlog } ?? queue.pending.first
     }
 
     private final func send(_ request: Request, in queue: HostQueue) {
@@ -464,17 +497,32 @@ final class SendStep: Step {
             return
         }
 
+        startPathMonitor()
         renewSession(before: queue)
+        queue.lastRequestDate = Date()
         request.attempt += 1
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
-            let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted)
             self.sendStepWorkingQueue.async {
+                let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted, hasNetwork: self.hasNetwork())
                 self.handle(outcome, of: request, in: queue)
             }
         }
         task.delegate = observer
         task.resume()
+    }
+
+    private final func startPathMonitor() {
+        guard networkCheck == nil && pathMonitor == nil else {
+            return
+        }
+        let monitor = NWPathMonitor()
+        monitor.start(queue: sendStepWorkingQueue)
+        pathMonitor = monitor
+    }
+
+    private final func hasNetwork() -> Bool {
+        return networkCheck?() ?? (pathMonitor?.currentPath.status == .satisfied)
     }
 
     private final func claim(_ key: String) -> Bool {
@@ -490,8 +538,9 @@ final class SendStep: Step {
     }
 
     private final func handle(_ outcome: Outcome, of request: Request, in queue: HostQueue) {
-        queue.lastRequestEnd = .now()
-        queue.lastRequestEndDate = Date()
+        if request.backlog {
+            queue.lastBacklogEnd = .now()
+        }
         guard !request.discarded else {
             complete(request, in: queue)
             return
@@ -539,11 +588,10 @@ final class SendStep: Step {
         let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), minimum)
         if request.attempt < policy.maxAttempts && delay <= policy.maxRetryDelay {
             restore(request)
-            sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), interval)) {
+            sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), request.backlog ? interval : 0)) {
                 self.send(request, in: queue)
             }
         } else {
-            request.attempt = 0
             queue.busy = false
             giveUp()
             processNext(queue)
@@ -604,12 +652,13 @@ final class SendStep: Step {
         }
     }
 
-    /// Stores a request until the end of a pause, or drops it when its events must not be stored
+    /// Stores a request until the end of a pause. When its events must not be stored, it waits in memory, only as long as attempts are left
     private final func keepForLater(_ request: Request, in queue: HostQueue) {
-        if request.model.memoryOnly {
-            remove(request, from: queue)
-        } else {
+        if !request.model.memoryOnly {
+            request.attempt = 0
             restore(request)
+        } else if request.attempt >= policy.maxAttempts {
+            remove(request, from: queue)
         }
     }
 

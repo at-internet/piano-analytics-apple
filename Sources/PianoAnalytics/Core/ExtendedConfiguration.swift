@@ -47,7 +47,9 @@ extension PA {
         
         /// How long the SDK keeps trying to deliver events after sending to their host failed while the device is online, in seconds
         ///
-        /// Such events stay stored and are sent again later, e.g. when the server is down or a DNS filter blocks the collection domain.
+        /// Such events stay stored and are sent again later, e.g. when the server is down, or when a DNS filter
+        /// or the tracking protection of the system blocks the collection domain.
+        /// After a 5xx answer the server may have processed an event already, so sending it again may duplicate it.
         /// The time counts from a failure that happened after the event was created, not from its creation,
         /// so events stored during a long time offline are not deleted by the first failure once the network is back.
         /// An event is deleted when sending it fails again after this time. When the host accepted nothing at all since the failure,

@@ -57,7 +57,12 @@ class SendTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        // Put teardown code here. This method is called after the invocation of each test method in the class.
+        /// without network, the event would be written back to the documents of the user
+        pa.deleteOfflineData()
+        let done = expectation(description: "deleted")
+        pa.getModel { _ in done.fulfill() }
+        wait(for: [done], timeout: 5)
+        _ = SendStep.shared(PA.ExtendedConfiguration()).pendingCount
     }
 
     func testExample() throws {

@@ -38,7 +38,7 @@ final class WorkingQueue {
         return _queue
     }()
 
-    private final let steps: [Step]
+    final let steps: [Step]
     private final let processingMap: [ProcessingType: ([Step], inout Model, PianoAnalyticsWorkProtocol?) -> Void] = [
         ProcessingType.SetConfig: { (steps: [Step], m: inout Model, _: PianoAnalyticsWorkProtocol?) in
             for s in steps {

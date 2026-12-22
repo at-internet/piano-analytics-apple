@@ -47,10 +47,15 @@ final class StorageStep: Step {
     private final let fileCounterLock = NSLock()
     private final var fileCounter = 0
 
-    /// Stored requests decoded by the last read, by file. A file does not change once written,
+    /// SendStep holds the pending requests: once they are sent or deleted, their events do not stay in memory
+    private struct CachedModel {
+        weak var model: BuiltModel?
+    }
+
+    /// Requests decoded by the last read, by file. A file does not change once written,
     /// so pending files, read again on every flush, are decrypted only once
     private final let storedCacheLock = NSLock()
-    private final var storedCache: [String: BuiltModel] = [:]
+    private final var storedCache: [String: CachedModel] = [:]
     /// Leftover temporary files not recovered yet, listed by the first read, when no write is in progress
     private final var leftoverTemporaryFiles: Set<String>?
 
@@ -113,12 +118,14 @@ final class StorageStep: Step {
         return date.hasSuffix("Z") ? fileDateFormatter.date(from: date) : legacyFileDateFormatter.date(from: date)
     }
 
-    /// Stored file keys from the oldest file to the newest, legacy and current names mixed
-    final func chronologicalOrder(_ keys: [String]) -> [String] {
+    /// Stored file keys with their dates, from the oldest file to the newest, legacy and current names mixed
+    final func chronologicalOrder(_ keys: [String]) -> [(key: String, date: Date?)] {
         return keys
-            .map { (key: $0, date: fileDate($0) ?? Date.distantPast) }
-            .sorted { $0.date != $1.date ? $0.date < $1.date : $0.key < $1.key }
-            .map { $0.key }
+            .map { (key: $0, date: fileDate($0)) }
+            .sorted {
+                let (first, second) = ($0.date ?? .distantPast, $1.date ?? .distantPast)
+                return first != second ? first < second : $0.key < $1.key
+            }
     }
 
     /// Files created before this date are deleted by deleteOfflineData. With no remaining days every file is,
@@ -193,9 +200,13 @@ final class StorageStep: Step {
             return false
         }
 
-        let temporaryURL = url.deletingLastPathComponent().appendingPathComponent(StorageStep.TemporaryFilenamePrefix + url.lastPathComponent)
+        var temporaryURL = url.deletingLastPathComponent().appendingPathComponent(StorageStep.TemporaryFilenamePrefix + url.lastPathComponent)
+        /// restoring a backup would send again the events delivered since
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
         do {
             try Data(encryptedData.utf8).write(to: temporaryURL)
+            try? temporaryURL.setResourceValues(resourceValues)
             guard rename(temporaryURL.path, url.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
@@ -227,7 +238,7 @@ final class StorageStep: Step {
                 }
             for f in files {
                 let key = f.absoluteString
-                if let model = storedCache[key] {
+                if let model = storedCache[key]?.model {
                     storedData[key] = model
                     continue
                 }
@@ -245,7 +256,7 @@ final class StorageStep: Step {
         }
 
         /// files deleted since the last read leave the cache
-        storedCache = storedData
+        storedCache = storedData.mapValues { CachedModel(model: $0) }
         return storedData
     }
 

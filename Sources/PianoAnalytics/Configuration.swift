@@ -311,9 +311,10 @@ public final class ConfigurationBuilder {
     
     /// Set a new offline send interval
     ///
-    /// It does not slow down new events: they are sent one after the other, as soon as they are tracked.
+    /// It spreads out the events stored earlier and those held back by a pause after failures.
+    /// New events do not wait for it: they are sent first, one after the other.
     ///
-    /// - Parameter offlineSendInterval: minimum time to wait after a request before sending events stored earlier to the same host, in milliseconds
+    /// - Parameter offlineSendInterval: minimum time between two requests with such events to the same host, in milliseconds
     /// - Returns: updated Builder instance.
     public final func withOfflineSendInterval(_ offlineSendInterval: Int) -> ConfigurationBuilder {
         return self.set(ConfigurationKey.OfflineSendInterval, value: offlineSendInterval)
