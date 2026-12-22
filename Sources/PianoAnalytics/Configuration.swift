@@ -276,6 +276,7 @@ public final class ConfigurationBuilder {
     ///
     /// When it is off, the events of a visitor who opted out are not sent, and those recorded before but not sent yet are deleted:
     /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents.
+    /// When opting out is only the default mode, events are not sent either, but those recorded before are kept.
     ///
     /// - Parameter sendEventWhenOptout: allow hit sending
     /// - Returns: updated Builder instance.

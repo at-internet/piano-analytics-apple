@@ -375,6 +375,7 @@ public final class PianoAnalytics {
     /// Send offline data stored on device
     ///
     /// When the visitor opted out and `sendEventWhenOptout` is off, it is deleted instead.
+    /// When opting out is only the default mode, it is neither sent nor deleted.
     ///
     /// - Parameter config: custom config used only for this action
     /// - Parameter p: protocol to leave customer handling

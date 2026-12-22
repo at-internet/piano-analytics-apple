@@ -288,19 +288,6 @@ class SendPipelineTests: XCTestCase {
         waitUntil { sendStep.pendingCount == 0 }
     }
 
-    func testConfigurationOfASingleEventDeletesNothing() {
-        start(.Always)
-        track("a")
-        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
-
-        let model = Model()
-        model.events = [Event("b")]
-        model.configuration = ConfigurationBuilder().enableSendEventWhenOptout(false).build()
-        push(.SendEvents, model)
-        /// "b" is dropped, "a" is not
-        XCTAssertEqual(files().count, 1)
-    }
-
     func testOtherPrivacyModesKeepUnsentEvents() {
         start(.Always, sendEventWhenOptout: false)
         track("a")
@@ -330,6 +317,29 @@ class SendPipelineTests: XCTestCase {
             waitUntil { sendStep.pendingCount == 0 }
             XCTAssertEqual(StubURLProtocol.requests.count, 0, call)
         }
+    }
+
+    func testOutdatedOptoutDeletesNothingBeforePianoConsentsIsInitialized() throws {
+        /// the visitor opted out through the SDK, then accepted through PianoConsents
+        start(.Always, sendEventWhenOptout: false)
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+        PianoConsents.initialize(configuration: .init(requireConsents: true))
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+        let consentsKey = "io.piano.consents.consents"
+        let consents = try XCTUnwrap(UserDefaults.standard.object(forKey: consentsKey))
+        track("a")
+        XCTAssertEqual(files().count, 1)
+
+        /// after the next launch, the calls that come before PianoConsents is initialized see the old mode
+        PianoConsents.initialize(configuration: .init())
+        UserDefaults.standard.set(consents, forKey: consentsKey)
+        track("b")
+        push(.SendOfflineData)
+        XCTAssertEqual(files().count, 1)
+
+        /// opting out now is another matter
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+        XCTAssertEqual(files(), [])
     }
 
     func testStoredEventsAreNotSentAfterAnOptoutOfAnEarlierVersion() {
