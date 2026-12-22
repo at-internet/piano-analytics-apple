@@ -626,6 +626,23 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "b", "a"])
     }
 
+    func testPauseCutToMaxRetryAfterIsJittered() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        policy.maxRetryAfter = 1
+        policy.jitter = 1.5...1.5
+        StubURLProtocol.reset([.status(503, ["Retry-After": "3600"]), .status(200, [:])])
+        send(makeStep(policy: policy), makeModel(["a"]))
+
+        /// clients told to wait longer than the cap do not all come back right at the cap
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        let requests = StubURLProtocol.requests
+        guard requests.count >= 2 else {
+            return XCTFail("only \(requests.count) requests")
+        }
+        XCTAssertGreaterThanOrEqual(requests[1].date.timeIntervalSince(requests[0].date), 1.45)
+    }
+
     func testPauseGrowsUntilDelivery() {
         var policy = self.policy
         policy.minPause = 0.5

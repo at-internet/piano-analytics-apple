@@ -48,6 +48,7 @@ final class SendStep: Step {
         /// also the pause of every queue while the device is offline
         var minPause: TimeInterval = 30
         var maxPause: TimeInterval = 600
+        /// Longest pause asked by Retry-After, before the jitter
         var maxRetryAfter: TimeInterval = 3600
         /// Random factor of retry delays and pauses, so that clients failed by the same outage do not come back in sync
         var jitter: ClosedRange<Double> = 1...1.5
@@ -451,7 +452,8 @@ final class SendStep: Step {
     }
 
     private final func pause(_ queue: HostQueue, atLeast minimum: TimeInterval) {
-        let duration = min(jittered(max(queue.nextPause, minimum)), policy.maxRetryAfter)
+        /// jittered after the cap, so that clients told to wait longer do not all come back at the cap
+        let duration = jittered(min(max(queue.nextPause, minimum), policy.maxRetryAfter))
         queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
         queue.paused = true
         sendStepWorkingQueue.asyncAfter(deadline: .now() + duration) {
