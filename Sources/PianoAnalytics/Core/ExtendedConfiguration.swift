@@ -35,11 +35,13 @@ extension PA {
         /// Called once, before the first request. The SDK sends all requests through the returned session and never invalidates it.
         /// The session must stay valid for the lifetime of the app: creating a request on an invalidated session raises an exception.
         /// When set, `configureURLSession` is not used.
+        /// The SDK can't make this session open a new connection after an idle time, so an event sent over a connection that died meanwhile is lost.
+        /// Prefer `configureURLSession` when a session configuration is enough.
         public var urlSession: (() -> URLSession)? = nil
 
         /// Configure URL session
         ///
-        /// Called once, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
+        /// Called once, before the first request, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
         public var configureURLSession: ((URLSessionConfiguration) -> Void)? = nil
         
         /// How long the SDK keeps events it fails to deliver while the device is online, counted from the creation of each event, in seconds

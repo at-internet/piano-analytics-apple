@@ -25,7 +25,7 @@
 
 import Foundation
 
-/// Sends stored requests over a single long lived URLSession: one at a time per host, in storage order.
+/// Sends stored requests over a long lived URLSession: one at a time per host, in storage order.
 /// The next request to a host waits at least `offlineSendInterval` after the end of the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
 /// while the queues of other hosts go on; the requests of that host older than `undeliveredEventLifetime` are deleted.
@@ -50,6 +50,8 @@ final class SendStep: Step {
         var maxPause: TimeInterval = 600
         /// Longest pause asked by Retry-After, before the jitter
         var maxRetryAfter: TimeInterval = 3600
+        /// A connection idle for longer may be dead without URLSession knowing it, e.g. dropped by a NAT or while the app was suspended
+        var maxIdleTime: TimeInterval = 30
         /// Random factor of retry delays and pauses, so that clients failed by the same outage do not come back in sync
         var jitter: ClosedRange<Double> = 1...1.5
     }
@@ -102,6 +104,8 @@ final class SendStep: Step {
         var nextPause: TimeInterval
         /// End of the last request that went out
         var lastRequestEnd: DispatchTime?
+        /// The same moment on a clock that also counts the time the device sleeps
+        var lastRequestEndDate: Date?
 
         init(nextPause: TimeInterval) {
             self.nextPause = nextPause
@@ -156,7 +160,8 @@ final class SendStep: Step {
 
     // MARK: Queue state, accessed on sendStepWorkingQueue only
 
-    /// Shared by all requests so connections are reused; never invalidated, as it may belong to the app
+    /// Shared by all requests so connections are reused. A session of the app is never invalidated,
+    /// one made by the SDK is replaced after an idle time
     private final lazy var session: URLSession = makeSession()
     /// By "host:port"
     private final var queues: [String: HostQueue] = [:]
@@ -251,6 +256,21 @@ final class SendStep: Step {
         sessionConfig.timeoutIntervalForResource = policy.resourceTimeout
         extendedConfiguration.configureURLSession?(sessionConfig)
         return URLSession(configuration: sessionConfig)
+    }
+
+    /// A request sent over a dead connection fails as if it had gone out, so it could not be sent again.
+    /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones.
+    /// A session of the app is left as it is
+    private final func renewSession(before queue: HostQueue) {
+        guard extendedConfiguration.urlSession == nil, let lastEnd = queue.lastRequestEndDate,
+              /// a negative time means that the clock was set back: the idle time is unknown
+              !(0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastEnd)) else {
+            return
+        }
+        let idleSession = session
+        session = URLSession(configuration: idleSession.configuration)
+        /// requests being sent to other hosts go on
+        idleSession.finishTasksAndInvalidate()
     }
 
     private final func makeURLRequest(_ request: Request) -> URLRequest? {
@@ -348,6 +368,7 @@ final class SendStep: Step {
             return
         }
 
+        renewSession(before: queue)
         request.attempt += 1
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
@@ -374,6 +395,7 @@ final class SendStep: Step {
 
     private final func handle(_ outcome: Outcome, of request: Request, in queue: HostQueue) {
         queue.lastRequestEnd = .now()
+        queue.lastRequestEndDate = Date()
         guard !request.discarded else {
             complete(request, in: queue)
             return

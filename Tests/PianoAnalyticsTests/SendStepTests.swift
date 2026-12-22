@@ -147,7 +147,7 @@ final class StubURLProtocol: URLProtocol {
     }
 }
 
-/// TCP server on localhost that never answers
+/// TCP server on localhost
 final class LocalServer {
 
     enum Behavior {
@@ -155,6 +155,9 @@ final class LocalServer {
         case closeAfterReading
         /// Keeps the connection open and silent, so that a TLS handshake never completes
         case silent
+        /// Answers the first request of a connection and closes it without an answer on the next one,
+        /// as a connection that died while it was idle
+        case answerOnce
     }
 
     private let listener: NWListener
@@ -182,14 +185,40 @@ final class LocalServer {
         connections.append(connection)
         lock.unlock()
         connection.start(queue: .global())
-        guard case .closeAfterReading = behavior else {
+        switch behavior {
+        case .silent:
             return
+        case .answerOnce:
+            answer(connection, received: "")
+            return
+        case .closeAfterReading:
+            break
         }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
             if data != nil {
                 self.didReceive()
             }
             connection.cancel()
+        }
+    }
+
+    /// The headers and the body of a request may arrive separately
+    private func answer(_ connection: NWConnection, received text: String) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+            guard let data = data else {
+                return
+            }
+            let text = text + String(decoding: data, as: UTF8.self)
+            guard text.hasSuffix("{\"events\":[]}") else {
+                self.answer(connection, received: text)
+                return
+            }
+            self.didReceive()
+            connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                    connection.cancel()
+                }
+            })
         }
     }
 
@@ -507,7 +536,10 @@ class SendStepTests: XCTestCase {
         let appSession = URLSession(configuration: config)
         let lock = NSLock()
         var created = 0
-        let step = makeStep { ec in
+        /// an idle time does not replace a session of the app
+        var policy = self.policy
+        policy.maxIdleTime = 0.05
+        let step = makeStep(policy: policy) { ec in
             ec.urlSession = {
                 lock.lock()
                 created += 1
@@ -517,7 +549,8 @@ class SendStepTests: XCTestCase {
         }
 
         send(step, makeModel(["a"]))
-        waitUntil { StubURLProtocol.requests.count == 1 }
+        waitUntil { step.pendingCount == 0 }
+        Thread.sleep(forTimeInterval: 0.1)
         send(step, makeModel(["b"]))
         waitUntil { StubURLProtocol.requests.count == 2 }
         lock.lock()
@@ -586,6 +619,86 @@ class SendStepTests: XCTestCase {
 
         deleteOfflineData(step)
         waitUntil { step.pendingCount == 0 }
+    }
+
+    func testRequestAfterIdleTimeUsesNewConnection() throws {
+        var policy = self.policy
+        policy.maxIdleTime = 0.3
+        let server = try LocalServer(.answerOnce)
+        waitUntil { server.port != nil }
+        let host = "http://127.0.0.1:\(try XCTUnwrap(server.port))"
+        let step = makeStep(policy: policy, stub: false)
+        send(step, makeModel(["a"], host: host))
+        waitUntil { server.requests == 1 }
+        waitUntil { step.pendingCount == 0 }
+        Thread.sleep(forTimeInterval: 0.5)
+
+        /// over the first connection, which is dead by now, "b" would be lost
+        send(step, makeModel(["b"], host: host))
+        waitUntil { server.requests == 2 }
+        XCTAssertEqual(server.connectionCount, 2)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testSessionRenewedAfterIdleTimeKeepsItsConfiguration() {
+        var policy = self.policy
+        policy.maxIdleTime = 0.1
+        let lock = NSLock()
+        var configured = 0
+        let step = makeStep(policy: policy) { ec in
+            ec.configureURLSession = {
+                lock.lock()
+                configured += 1
+                lock.unlock()
+                $0.protocolClasses = [StubURLProtocol.self]
+                $0.timeoutIntervalForRequest = 5
+            }
+        }
+        send(step, makeModel(["a"]))
+        waitUntil { step.pendingCount == 0 }
+        Thread.sleep(forTimeInterval: 0.2)
+        send(step, makeModel(["b"]))
+
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        XCTAssertEqual(StubURLProtocol.requests.map(\.timeout), [5, 5])
+        lock.lock()
+        XCTAssertEqual(configured, 1)
+        lock.unlock()
+    }
+
+    func testRenewingTheSessionDoesNotStopOtherRequests() {
+        var policy = self.policy
+        policy.maxIdleTime = 0.1
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["b1"], host: "https://b.test"))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        waitUntil { step.pendingCount == 0 }
+        Thread.sleep(forTimeInterval: 0.2)
+
+        /// "b2" renews the session while "a" is being sent
+        StubURLProtocol.reset([.status(200, [:])], delay: 1)
+        send(step, makeModel(["a"], host: "https://a.test"))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        send(step, makeModel(["b2"], host: "https://b.test"))
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        settle()
+        XCTAssertEqual(step.pendingCount, 2)
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "b2"])
+    }
+
+    func testRequestsInARowShareAConnection() throws {
+        let server = try LocalServer(.answerOnce)
+        waitUntil { server.port != nil }
+        let step = makeStep(stub: false)
+        send(step, makeModel(["a", "b"], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+
+        /// the server answers "a" and closes the connection on "b"
+        waitUntil { server.requests == 1 }
+        waitUntil { step.pendingCount == 0 }
+        settle()
+        XCTAssertEqual(server.connectionCount, 1)
+        XCTAssertEqual(server.requests, 1)
     }
 
     func testServerErrorIsRetried() {
