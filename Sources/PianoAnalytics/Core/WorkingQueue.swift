@@ -76,11 +76,15 @@ final class WorkingQueue {
         }
     ]
 
-    init(_ extendedConfiguration: PA.ExtendedConfiguration) {
+    init(steps: [Step]) {
+        self.steps = steps
+    }
+
+    convenience init(_ extendedConfiguration: PA.ExtendedConfiguration) {
         let cs = ConfigurationStep.shared(extendedConfiguration.configFileLocation)
         let ps = PrivacyStep(cs)
         let sendStep = SendStep.shared(extendedConfiguration)
-        self.steps = [
+        self.init(steps: [
             cs,
             VisitorIDStep.shared(ps),
             CrashHandlingStep.shared(ps),
@@ -94,7 +98,7 @@ final class WorkingQueue {
             StorageStep.shared,
             OnBeforeSendCallStep(sendStep),
             sendStep
-        ]
+        ])
     }
 
     final func getModelAsync(_ completionHandler: ((_ m: Model) -> Void)?) {

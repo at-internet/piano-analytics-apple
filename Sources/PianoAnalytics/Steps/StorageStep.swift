@@ -54,13 +54,17 @@ final class StorageStep: Step {
     /// Leftover temporary files not recovered yet, listed by the first read, when no write is in progress
     private final var leftoverTemporaryFiles: Set<String>?
 
+    private final let directory: URL?
     private final let encrypt: (String, EncryptionMode) -> String?
     private final let decrypt: (String) -> Crypt.Decrypted
 
+    /// - Parameter directory: where files are stored, by default in the documents of the app, or in its caches on tvOS
     /// - Parameter legacyTimeZone: time zone of the dates in legacy file names
-    init(encrypt: @escaping (String, EncryptionMode) -> String? = { Crypt.encrypt(data: $0, encryptionMode: $1) },
+    init(directory: URL? = nil,
+         encrypt: @escaping (String, EncryptionMode) -> String? = { Crypt.encrypt(data: $0, encryptionMode: $1) },
          decrypt: @escaping (String) -> Crypt.Decrypted = { Crypt.decrypt(data: $0) },
          legacyTimeZone: TimeZone = .autoupdatingCurrent) {
+        self.directory = directory
         self.encrypt = encrypt
         self.decrypt = decrypt
         let formatter = DateFormatter()
@@ -158,6 +162,9 @@ final class StorageStep: Step {
     // MARK: Private methods
 
     private final func getDocumentsDirectory() -> URL? {
+        if let directory = directory {
+            return directory
+        }
         #if os(tvOS)
         guard let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).last else {
             return nil

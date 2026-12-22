@@ -47,7 +47,7 @@ final class ConfigurationStep: Step {
 
     private final let configuration: Configuration
 
-    private init(configFileLocation: String?) {
+    init(configFileLocation: String?) {
         self.configuration = Configuration(file: configFileLocation)
     }
 

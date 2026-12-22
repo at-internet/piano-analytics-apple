@@ -87,13 +87,13 @@ final class SendStep: Step {
         /// Offline data was deleted: never send or store the request again
         var discarded = false
 
-        init(key: String, model: BuiltModel, userAgent: String, encryptionMode: EncryptionMode) {
+        init(key: String, model: BuiltModel, created: Date?, userAgent: String, encryptionMode: EncryptionMode) {
             self.key = key
             self.model = model
             self.host = model.uri.flatMap { URLComponents(string: $0) }.map { "\($0.host ?? ""):\($0.port.map(String.init) ?? "")" } ?? ""
             self.userAgent = userAgent
             self.encryptionMode = encryptionMode
-            self.created = StorageStep.shared.fileDate(key)
+            self.created = created
             self.failureDate = model.failureDate
         }
     }
@@ -167,12 +167,14 @@ final class SendStep: Step {
     private final let extendedConfiguration: PA.ExtendedConfiguration
     private final let policy: Policy
     private final let userDefaults: UserDefaults
+    private final let storage: StorageStep
     private final let sendStepWorkingQueue = DispatchQueue(label: "PianoSendStepWorkingQueue")
 
-    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy(), userDefaults: UserDefaults = .standard) {
+    init(ec: PA.ExtendedConfiguration, policy: Policy = Policy(), userDefaults: UserDefaults = .standard, storage: StorageStep = .shared) {
         extendedConfiguration = ec
         self.policy = policy
         self.userDefaults = userDefaults
+        self.storage = storage
     }
 
     // MARK: Queue state, accessed on sendStepWorkingQueue only
@@ -353,11 +355,11 @@ final class SendStep: Step {
 
         sendStepWorkingQueue.async {
             self.interval = max(interval, 0)
-            for key in StorageStep.shared.chronologicalOrder(Array(added.keys)) {
+            for key in self.storage.chronologicalOrder(Array(added.keys)) {
                 guard let model = added[key] else {
                     continue
                 }
-                let request = Request(key: key, model: model, userAgent: userAgent, encryptionMode: encryptionMode)
+                let request = Request(key: key, model: model, created: self.storage.fileDate(key), userAgent: userAgent, encryptionMode: encryptionMode)
                 self.queue(for: request.host).pending.append(request)
             }
             /// a flush comes from a new event or from the app: the network may be back
@@ -577,7 +579,7 @@ final class SendStep: Step {
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place
     private final func restore(_ request: Request) {
-        if StorageStep.shared.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode, failureDate: request.failureDate) {
+        if storage.restoreData(request.model, key: request.key, encryptionMode: request.encryptionMode, failureDate: request.failureDate) {
             request.claimed = false
         }
     }
@@ -662,7 +664,7 @@ final class SendStep: Step {
 
     /// Runs after StorageStep deleted the offline files: drops the queued requests of deleted files
     func processDeleteOfflineData(m: inout Model) {
-        let storage = StorageStep.shared
+        let storage = self.storage
         let limit = storage.expiryDate(remainingDays: m.storageDaysRemaining)
         sendStepWorkingQueue.async {
             for queue in self.queues.values {
