@@ -694,6 +694,8 @@ final class SendStep: Step {
         /// jittered after the cap, so that clients told to wait longer do not all come back at the cap
         let asked = jittered(min(retryAfter ?? 0, policy.maxRetryAfter))
         if asked > 0 {
+            /// the events that must not be stored wait only once: they would pile up in memory while the server keeps asking
+            queue.pending.filter { $0.model.memoryOnly && $0.backlog }.forEach { remove($0, from: queue) }
             /// also holds after the app is launched again, unlike the pause the SDK chose, which may be longer
             setRetryDate(Date().addingTimeInterval(asked), of: queue)
             wait(queue, for: asked)

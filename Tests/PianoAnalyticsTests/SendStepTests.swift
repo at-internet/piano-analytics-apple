@@ -2083,7 +2083,36 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["e0", "e0"] + names)
     }
 
-    func testMemoryOnlyRequestKeepsItsAttemptsAfterALongRetryAfter() {
+    func testMemoryOnlyRequestsWaitForTheServerOnlyOnce() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.1
+        policy.maxRetryAfter = 0.5
+        policy.jitter = 1...1
+        /// the pauses of the SDK end first
+        policy.maxPause = 0.3
+        let wait = StubURLProtocol.Reply.status(503, ["Retry-After": "1"])
+        StubURLProtocol.reset([wait, wait, .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"], memoryOnly: true), new: true)
+        waitUntil { self.retryDates.count == 1 }
+        for name in ["b", "c"] {
+            send(step, makeModel([name], memoryOnly: true), new: true)
+        }
+        send(step, makeModel(["stored"]), new: true)
+        XCTAssertEqual(step.pendingCount, 4)
+
+        /// "a" is asked to wait again: the events that waited with it are dropped, unlike the stored one
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        waitUntil { step.pendingCount == 1 }
+        XCTAssertTrue(fileExists("stored"))
+        /// this one only waits now
+        send(step, makeModel(["d"], memoryOnly: true), new: true)
+
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a", "stored", "d"])
+    }
+
+    func testMemoryOnlyRequestIsSentAgainAfterALongRetryAfter() {
         var policy = self.policy
         policy.maxRetryDelay = 0.1
         let wait = StubURLProtocol.Reply.status(429, ["Retry-After": "1"])
@@ -2091,15 +2120,15 @@ class SendStepTests: XCTestCase {
         policy.maxRetryAfter = 0.3
         StubURLProtocol.reset([wait, .status(200, [:])])
         let step = makeStep(policy: policy)
-        send(step, makeModel(["a"], memoryOnly: true))
+        send(step, makeModel(["a"], memoryOnly: true), new: true)
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(sentFiles(), ["a", "a"])
 
-        /// still dropped after the last one
+        /// dropped when the server asks to wait again
         StubURLProtocol.reset([wait])
-        send(step, makeModel(["b"], memoryOnly: true))
+        send(step, makeModel(["b"], memoryOnly: true), new: true)
         waitUntil { step.pendingCount == 0 }
-        XCTAssertEqual(sentFiles(), ["b", "b", "b"])
+        XCTAssertEqual(sentFiles(), ["b", "b"])
         XCTAssertFalse(fileExists("b"))
     }
 
