@@ -515,6 +515,17 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(outcomeWithNetwork(.notConnectedToInternet, started: true), .lost)
         XCTAssertEqual(outcomeWithNetwork(.dataNotAllowed, started: false), .offline)
 
+        /// a session that waits for a network does not tell that there is none: it times out
+        for (code, hasNetwork, started, expected): (URLError.Code, Bool, Bool?, SendStep.Outcome) in [
+            (.timedOut, false, false, .offline),
+            (.timedOut, true, false, .notDelivered(retryAfter: nil)),
+            (.timedOut, false, true, .lost),
+            (.cannotFindHost, false, false, .notDelivered(retryAfter: nil))
+        ] {
+            XCTAssertEqual(SendStep.outcome(response: nil, error: URLError(code), requestStarted: started, hasNetwork: hasNetwork, waitsForConnectivity: true),
+                           expected, "\(code) \(hasNetwork)")
+        }
+
         /// the app has a network, but of a kind its session must not use: no host can be reached
         for reason: URLError.NetworkUnavailableReason in [.cellular, .expensive, .constrained] {
             let error = StubURLProtocol.Reply.restrictedError(reason)
@@ -2003,6 +2014,36 @@ class SendStepTests: XCTestCase {
         send(step, makeModel(["new"]), new: true)
         waitUntil(timeout: 2) { step.pendingCount == 0 }
         XCTAssertEqual(Set(sentFiles()), ["new", old])
+    }
+
+    func testTimeoutOfASessionThatWaitsForANetworkMeansOffline() throws {
+        /// the TLS handshake never completes: the request times out before any of it goes out
+        let server = try LocalServer(.silent)
+        waitUntil { server.port != nil }
+        var policy = self.policy
+        policy.maxAttempts = 1
+        for hasNetwork in [true, false] {
+            let step = makeStep(policy: policy, stub: false, hasNetwork: hasNetwork) { ec in
+                ec.configureURLSession = {
+                    $0.connectionProxyDictionary = [:]
+                    $0.waitsForConnectivity = true
+                    /// the request timeout only starts once connected
+                    $0.timeoutIntervalForResource = 0.4
+                }
+            }
+            send(step, makeModel([fileName(daysAgo: 0.1)], host: "https://127.0.0.1:\(try XCTUnwrap(server.port))"))
+
+            if hasNetwork {
+                waitUntil { self.failureDates.count == 1 }
+            } else {
+                /// the failure does not count against the host, whose events would be deleted if it lasted
+                Thread.sleep(forTimeInterval: 1.5)
+                XCTAssertEqual(failureDates, [:])
+            }
+            XCTAssertEqual(step.pendingCount, 1)
+            deleteOfflineData(step)
+            waitUntil { step.pendingCount == 0 }
+        }
     }
 
     func testTheSystemTellsWhetherTheAppHasANetwork() {

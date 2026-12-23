@@ -261,7 +261,9 @@ final class SendStep: Step {
     // MARK: Package methods
 
     /// - Parameter hasNetwork: the app has a usable network
-    static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?, hasNetwork: Bool = false) -> Outcome {
+    /// - Parameter waitsForConnectivity: the session waits for a network instead of failing without one
+    static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?, hasNetwork: Bool = false,
+                        waitsForConnectivity: Bool = false) -> Outcome {
         if let response = response as? HTTPURLResponse {
             switch response.statusCode {
             case 200...399:
@@ -291,6 +293,9 @@ final class SendStep: Step {
             /// With a reason, the app has a network that its session must not use, e.g. a cellular one: no host can be reached
             let hostBlocked = code == .notConnectedToInternet && hasNetwork && error?.networkUnavailableReason == nil
             return hostBlocked ? .notDelivered(retryAfter: nil) : .offline
+        }
+        if code == .timedOut && waitsForConnectivity && !hasNetwork {
+            return .offline
         }
         return .notDelivered(retryAfter: nil)
     }
@@ -525,6 +530,7 @@ final class SendStep: Step {
         startPathMonitor()
         queue.lastRequestDate = Date()
         request.attempt += 1
+        let waitsForConnectivity = session.configuration.waitsForConnectivity
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
@@ -532,7 +538,8 @@ final class SendStep: Step {
                     queue.lostRequests = 0
                     queue.needsNewSession = response.statusCode == 421
                 }
-                let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted, hasNetwork: self.hasNetwork())
+                let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted,
+                                               hasNetwork: self.hasNetwork(), waitsForConnectivity: waitsForConnectivity)
                 self.handle(outcome, of: request, in: queue)
             }
         }
