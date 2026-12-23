@@ -707,7 +707,8 @@ final class SendStep: Step {
         queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
         runOnce(after: duration) {
             queue.paused = false
-            self.resume(queue)
+            self.addHeldBackRequestsToBacklog(of: queue)
+            self.processNext(queue)
         }
     }
 
@@ -715,14 +716,17 @@ final class SendStep: Step {
     private final func wait(_ queue: HostQueue, for duration: TimeInterval) {
         runOnce(after: duration) {
             self.setRetryDate(nil, of: queue)
-            self.resume(queue)
+            /// unlike a pause, it held back every request
+            queue.pending.forEach { $0.backlog = true }
+            self.processNext(queue)
         }
     }
 
-    /// The requests held back until now go out spread out
-    private final func resume(_ queue: HostQueue) {
-        queue.pending.forEach { $0.backlog = true }
-        processNext(queue)
+    /// The requests that waited for the end of a pause go out spread out. The events that must not be stored did not wait for it
+    private final func addHeldBackRequestsToBacklog(of queue: HostQueue) {
+        for request in queue.pending where !request.model.memoryOnly {
+            request.backlog = true
+        }
     }
 
     private final func pauseWhileOffline() {
@@ -745,9 +749,7 @@ final class SendStep: Step {
             return
         }
         offline = false
-        queues.values.forEach { queue in
-            queue.pending.forEach { $0.backlog = true }
-        }
+        queues.values.forEach { addHeldBackRequestsToBacklog(of: $0) }
     }
 
     /// Runs the block once the delay is over on either clock: DispatchTime stops while the device sleeps, and the wall clock may be set back

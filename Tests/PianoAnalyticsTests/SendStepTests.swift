@@ -2053,6 +2053,36 @@ class SendStepTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(dates[4].timeIntervalSince(dates[3]), 0.95)
     }
 
+    func testMemoryOnlyRequestsAreNotSpacedAfterAPauseThatDidNotHoldThemBack() {
+        let failure = StubURLProtocol.Reply.status(503, [:])
+        StubURLProtocol.reset([failure, failure, failure, .status(200, [:])], delay: 0.05)
+        let step = makeStep()
+        let names = (0..<15).map { "e\($0)" }
+        for name in names {
+            send(step, makeModel([name], intervalMs: 2000, memoryOnly: true), new: true)
+        }
+
+        /// the pause ends after 0.3 to 0.45 s, while they wait for one another
+        waitUntil(timeout: 2.5) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["e0", "e0"] + names)
+    }
+
+    func testMemoryOnlyRequestsAreNotSpacedByTheEndOfAnOfflinePause() {
+        var policy = self.policy
+        policy.minPause = 30
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)], delay: 0.05)
+        let step = makeStep(policy: policy)
+        /// each new event ends the pause, while the previous ones wait for one another
+        let names = (0..<8).map { "e\($0)" }
+        for name in names {
+            send(step, makeModel([name], intervalMs: 2000, memoryOnly: true), new: true)
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["e0", "e0"] + names)
+    }
+
     func testMemoryOnlyRequestKeepsItsAttemptsAfterALongRetryAfter() {
         var policy = self.policy
         policy.maxRetryDelay = 0.1
