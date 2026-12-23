@@ -56,8 +56,9 @@ final class SendStep: Step {
         var maxPause: TimeInterval = 600
         /// Longest pause asked by Retry-After, before the jitter
         var maxRetryAfter: TimeInterval = 3600
-        /// A connection idle for longer may be dead without URLSession knowing it, e.g. dropped by a NAT or while the app was suspended
-        var maxIdleTime: TimeInterval = 30
+        /// A connection idle for longer may be dead without URLSession knowing it, e.g. dropped by a NAT or while the app was suspended,
+        /// or about to be closed by the server, which many do after 5 s: a request sent at that moment is lost
+        var maxIdleTime: TimeInterval = 4
         /// Random factor of retry delays and pauses, so that clients failed by the same outage do not come back in sync
         var jitter: ClosedRange<Double> = 1...1.5
     }

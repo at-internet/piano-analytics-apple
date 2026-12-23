@@ -532,7 +532,7 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(policy.minPause, 30)
         XCTAssertEqual(policy.maxPause, 600)
         XCTAssertEqual(policy.maxRetryAfter, 3600)
-        XCTAssertEqual(policy.maxIdleTime, 30)
+        XCTAssertEqual(policy.maxIdleTime, 4)
         XCTAssertEqual(policy.jitter, 1...1.5)
         XCTAssertEqual(PA.ExtendedConfiguration().undeliveredEventLifetime, 86_400)
 

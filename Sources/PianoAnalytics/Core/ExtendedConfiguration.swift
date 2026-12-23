@@ -33,7 +33,7 @@ extension PA {
         /// Create custom URLSession
         ///
         /// Called before the first request to each host, and again when the SDK needs a new connection: when the last request to the host
-        /// started more than 30 s ago, was lost, or was answered with a 421.
+        /// started more than 4 s ago, was lost, or was answered with a 421.
         /// Return a new session each time. The SDK invalidates the previous one once no host uses it any more.
         /// An app may also return the same session every time: the SDK never invalidates it, and it must stay valid for the lifetime of the app,
         /// as creating a request on an invalidated session raises an exception. But then the SDK can't make it open a new connection:
