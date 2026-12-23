@@ -43,7 +43,8 @@ final class Crypt {
     // MARK: Keychain state
 
     private static let keychainLock = NSLock()
-    /// The process can't store a key, e.g. a macOS app without the keychain entitlement: no need to ask again
+    /// The process can't store a key, as a macOS app without the keychain entitlement: no need to ask again.
+    /// Never set on other platforms, where apps have the entitlement: if the error came up there, it could be a passing one
     private static var keychainUnusable = false
 
     /// Stored data, as read now
@@ -124,6 +125,13 @@ final class Crypt {
                 kSecReturnData: true]
     }
 
+    /// The entitlement can't appear while the process runs
+    private static func keychainLacksEntitlement() {
+        #if os(macOS)
+        keychainUnusable = true
+        #endif
+    }
+
     /// nil when the keychain can't give them
     private static func getAllKeys() -> [SymmetricKey]? {
         var items: CFTypeRef?
@@ -150,8 +158,7 @@ final class Crypt {
         }
         guard status == errSecItemNotFound else {
             if status == errSecMissingEntitlement {
-                /// as from SecItemAdd below: the entitlement can't appear while the process runs
-                keychainUnusable = true
+                keychainLacksEntitlement()
             }
             return nil
         }
@@ -174,7 +181,7 @@ final class Crypt {
             }
             return (stored as? Data).map { SymmetricKey(data: $0) }
         case errSecMissingEntitlement:
-            keychainUnusable = true
+            keychainLacksEntitlement()
             return nil
         default:
             return nil
