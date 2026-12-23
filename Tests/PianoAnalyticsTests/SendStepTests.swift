@@ -2358,6 +2358,31 @@ class StorageStepTests: XCTestCase {
         pending = [:]
     }
 
+    func testFileWrittenBackIsNotDecryptedAgain() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var decryptions = 0
+        let storage = StorageStep(directory: directory, decrypt: { data in
+            decryptions += 1
+            return .data(data)
+        })
+        let file = directory.appendingPathComponent(storage.makeFileName())
+        try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"{}\"}".utf8).write(to: file)
+        /// as SendStep holds it while it is pending
+        let (key, pending) = try XCTUnwrap(storage.readData(in: directory).first)
+        XCTAssertEqual(decryptions, 1)
+
+        /// another event is tracked while the request is being sent
+        try FileManager.default.removeItem(at: file)
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
+
+        XCTAssertTrue(storage.restoreData(pending, key: key, encryptionMode: .None))
+        for _ in 0..<3 {
+            XCTAssertTrue(storage.readData(in: directory)[key] === pending)
+        }
+        XCTAssertEqual(decryptions, 1)
+    }
+
     func testEventsDoNotStayInMemoryOnceTheyAreNotPending() throws {
         let directory = try makeDirectory()
         let storage = StorageStep()

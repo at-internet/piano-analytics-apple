@@ -52,7 +52,7 @@ final class StorageStep: Step {
         weak var model: BuiltModel?
     }
 
-    /// Requests decoded by the last read, by file. A file does not change once written,
+    /// Requests decoded by the last read or written back since, by file. The events of a file never change,
     /// so pending files, read again on every flush, are decrypted only once
     private final let storedCacheLock = NSLock()
     private final var storedCache: [String: CachedModel] = [:]
@@ -163,7 +163,14 @@ final class StorageStep: Step {
         guard let jsonData = PianoAnalyticsUtils.toJSONData(fields) else {
             return false
         }
-        return writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: builtModel.encrypted ? .Force : encryptionMode)
+        guard writeData(String(decoding: jsonData, as: UTF8.self), to: url, encryptionMode: builtModel.encrypted ? .Force : encryptionMode) else {
+            return false
+        }
+        /// a read while the request was being sent found no file and removed it from the cache
+        storedCacheLock.lock()
+        storedCache[key] = CachedModel(model: builtModel)
+        storedCacheLock.unlock()
+        return true
     }
 
     // MARK: Private methods
