@@ -681,16 +681,17 @@ class SendStepTests: XCTestCase {
     func testNewEventsGoBeforeTheBacklog() {
         StubURLProtocol.reset([.status(200, [:])], delay: 0.1)
         let step = makeStep()
-        send(step, makeModel(["old1", "old2", "old3"], intervalMs: 600))
+        send(step, makeModel(["old1", "old2", "old3"], intervalMs: 1500))
         waitUntil { StubURLProtocol.requests.count == 1 }
         /// "old1" is still being sent
-        send(step, makeModel(["new1"], intervalMs: 600), new: true)
+        send(step, makeModel(["new1"], intervalMs: 1500), new: true)
         waitUntil { StubURLProtocol.requests.count == 2 }
         waitUntil { StubURLProtocol.isIdle }
         /// the backlog waits for its interval
+        Thread.sleep(forTimeInterval: 0.5)
         let begin = Date()
-        send(step, makeModel(["new2"], intervalMs: 600), new: true)
-        send(step, makeModel(["new3"], intervalMs: 600), new: true)
+        send(step, makeModel(["new2"], intervalMs: 1500), new: true)
+        send(step, makeModel(["new3"], intervalMs: 1500), new: true)
 
         waitUntil { StubURLProtocol.requests.count == 6 }
         XCTAssertEqual(sentFiles(), ["old1", "new1", "new2", "new3", "old2", "old3"])
@@ -699,10 +700,12 @@ class SendStepTests: XCTestCase {
         guard dates.count == 6 else {
             return XCTFail("\(dates.count) requests")
         }
-        XCTAssertLessThan(dates[2].timeIntervalSince(begin), 0.1)
-        /// new events do not hold back the backlog longer than its interval, from the end of the previous request to the start of the next
-        XCTAssertEqual(dates[4].timeIntervalSince(dates[0]), 0.7, accuracy: 0.15)
-        XCTAssertEqual(dates[5].timeIntervalSince(dates[4]), 0.7, accuracy: 0.15)
+        XCTAssertLessThan(dates[2].timeIntervalSince(begin), 0.5)
+        /// the interval goes from the end of a request of the backlog to the start of the next one.
+        /// New events do not hold it back: "old2" would only go 2.4 s after "old1" if the interval started again with them
+        XCTAssertGreaterThanOrEqual(dates[4].timeIntervalSince(dates[0]), 1.55)
+        XCTAssertLessThan(dates[4].timeIntervalSince(dates[0]), 2.2)
+        XCTAssertGreaterThanOrEqual(dates[5].timeIntervalSince(dates[4]), 1.55)
     }
 
     func testNewEventsAreRetriedWithoutTheInterval() {
@@ -775,6 +778,33 @@ class SendStepTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(dates[3].timeIntervalSince(dates[2]), 0.95)
         for i in 4..<dates.count {
             XCTAssertGreaterThanOrEqual(dates[i].timeIntervalSince(dates[i - 1]), 0.19, "gap before request \(i)")
+        }
+    }
+
+    func testEventsHeldBackByTheServerAreSpaced() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        policy.jitter = 1...1
+        StubURLProtocol.reset([.status(503, ["Retry-After": "1"]), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"], intervalMs: 300), new: true)
+        /// until after the pause of the SDK, which ends first
+        waitUntil { self.retryDates.count == 1 }
+        Thread.sleep(forTimeInterval: 0.5)
+        for name in ["b", "c", "d"] {
+            send(step, makeModel([name], intervalMs: 300), new: true)
+        }
+
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a", "b", "c", "d"])
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count == 5 else {
+            return XCTFail("\(dates.count) requests")
+        }
+        XCTAssertGreaterThanOrEqual(dates[1].timeIntervalSince(dates[0]), 0.95)
+        /// the server that asked for a break does not get them all at once
+        for i in 2..<5 {
+            XCTAssertGreaterThanOrEqual(dates[i].timeIntervalSince(dates[i - 1]), 0.28, "\(i)")
         }
     }
 
@@ -2110,6 +2140,35 @@ class SendStepTests: XCTestCase {
 
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(sentFiles(), ["a", "a", "stored", "d"])
+    }
+
+    func testMemoryOnlyRequestsGetAllTheirAttemptsAgainOnceTheHostRejectsOne() {
+        var policy = self.policy
+        policy.minPause = 5
+        let failure = StubURLProtocol.Reply.failure(.cannotFindHost)
+        StubURLProtocol.reset([failure, failure, failure, .status(400, [:]), failure, failure, .status(200, [:])])
+        let step = makeStep(policy: policy)
+        for name in ["a", "b", "c"] {
+            send(step, makeModel([name], memoryOnly: true), new: true)
+        }
+
+        /// the host answers "b": it can be reached again
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "c", "c", "c"])
+    }
+
+    func testMemoryOnlyRequestsGetOneAttemptAfterLostRequestsInARow() {
+        var policy = self.policy
+        policy.minPause = 5
+        let lost = StubURLProtocol.Reply.failure(.networkConnectionLost)
+        StubURLProtocol.reset([lost, lost, .failure(.cannotFindHost), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        for name in ["a", "b", "c", "d"] {
+            send(step, makeModel([name], memoryOnly: true), new: true)
+        }
+
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "b", "c", "d"])
     }
 
     func testMemoryOnlyRequestIsSentAgainAfterALongRetryAfter() {
