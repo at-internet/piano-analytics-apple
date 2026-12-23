@@ -812,6 +812,30 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.count, 0)
     }
 
+    func testFileIsKeptWhileTheHTTPProviderAnswers() {
+        /// e.g. waits for a token: if the app is killed meanwhile, nothing was sent
+        final class Provider: CustomHTTPProvider {
+            let asked = DispatchSemaphore(value: 0)
+            let answer = DispatchSemaphore(value: 0)
+            var headers: [String: String] {
+                asked.signal()
+                answer.wait()
+                return [:]
+            }
+            let query: [String: String] = [:]
+        }
+        let provider = Provider()
+        let step = makeStep { $0.httpProvider = provider }
+        send(step, makeModel(["a"]))
+
+        XCTAssertEqual(provider.asked.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(fileExists("a"))
+        provider.answer.signal()
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a"])
+        XCTAssertFalse(fileExists("a"))
+    }
+
     func testRequestTimeoutComesFromSessionConfiguration() {
         send(makeStep(), makeModel(["a"]))
         waitUntil { StubURLProtocol.requests.count == 1 }

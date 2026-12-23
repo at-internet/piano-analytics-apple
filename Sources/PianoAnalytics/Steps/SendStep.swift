@@ -501,6 +501,8 @@ final class SendStep: Step {
             complete(request, in: queue)
             return
         }
+        /// runs code of the app, which may take long: the file must still be there if the app is killed meanwhile
+        let urlRequest = makeURLRequest(request)
         if !request.claimed {
             /// the file is already gone when another flush sent it or offline data was deleted
             guard claim(request.key) else {
@@ -509,7 +511,7 @@ final class SendStep: Step {
             }
             request.claimed = true
         }
-        guard let urlRequest = makeURLRequest(request) else {
+        guard let urlRequest = urlRequest else {
             complete(request, in: queue)
             return
         }
