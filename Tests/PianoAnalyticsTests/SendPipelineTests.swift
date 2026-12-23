@@ -192,6 +192,19 @@ class SendPipelineTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.count, 1)
     }
 
+    func testEventsDoNotPileUpWithoutNetworkInNeverMode() {
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        start(.Never)
+        for i in 0..<10 {
+            track("event\(i)")
+        }
+
+        /// the first one uses up its attempts, the others get one each
+        waitUntil(timeout: 2) { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 12)
+        XCTAssertEqual(files(), [])
+    }
+
     func testEventStoredByAnotherModeStaysStoredInNeverMode() {
         start(.Always)
         track("stored")
@@ -329,22 +342,20 @@ class SendPipelineTests: XCTestCase {
     }
 
     func testOptoutDropsEventsKeptInMemoryOnly() {
-        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
-        start(.Never, sendEventWhenOptout: false, minPause: 1)
-        /// one call, two requests: the first one is dropped after its attempts, the other one waits for the network
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)], delay: 0.5)
+        start(.Never, sendEventWhenOptout: false)
+        /// one call, two requests: the first one is being sent, the other one waits for it
         let model = Model()
         model.events = (0..<60).map { Event("event\($0)") }
         push(.SendEvents, model)
-        waitUntil { StubURLProtocol.requests.count == 3 }
-        waitUntil { sendStep.pendingCount == 1 }
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        XCTAssertEqual(sendStep.pendingCount, 2)
         XCTAssertEqual(files(), [])
 
-        StubURLProtocol.reset([.status(200, [:])])
         setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
         waitUntil { sendStep.pendingCount == 0 }
-        /// until after the pause
-        Thread.sleep(forTimeInterval: 1.7)
-        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+        Thread.sleep(forTimeInterval: 0.7)
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
     }
 
     func testOptoutKeepsUnsentEventsWhenEventsAreStillSent() {

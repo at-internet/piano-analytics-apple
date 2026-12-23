@@ -1901,13 +1901,13 @@ class SendStepTests: XCTestCase {
         for error: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet] {
             var policy = self.policy
             policy.retryDelay = 0.2
-            policy.minPause = 1
+            policy.minPause = 5
             let failure = StubURLProtocol.Reply.failure(error)
             StubURLProtocol.reset([failure, failure, failure, .status(200, [:])])
             let step = makeStep(policy: policy)
             send(step, makeModel(["a", "b"], memoryOnly: true))
 
-            /// neither while "a" waits for its next attempt, nor during the pause
+            /// while "a" waits for its next attempt
             waitUntil { StubURLProtocol.requests.count == 1 }
             while step.pendingCount == 2 {
                 XCTAssertFalse(fileExists("a"), "\(error)")
@@ -1917,11 +1917,103 @@ class SendStepTests: XCTestCase {
             XCTAssertFalse(fileExists("a"), "\(error)")
             XCTAssertFalse(fileExists("b"), "\(error)")
 
-            /// "a" is dropped after its last attempt, "b" was not tried yet
-            waitUntil { step.pendingCount == 0 }
+            /// "a" is dropped after its last attempt, "b" does not wait for the end of the pause
+            waitUntil(timeout: 1) { step.pendingCount == 0 }
             XCTAssertEqual(sentFiles(), ["a", "a", "a", "b"], "\(error)")
             XCTAssertEqual(failureDates, [:], "\(error)")
         }
+    }
+
+    func testMemoryOnlyRequestsGetOneAttemptEachWhileTheHostFails() {
+        for error: URLError.Code in [.cannotFindHost, .notConnectedToInternet] {
+            var policy = self.policy
+            policy.minPause = 5
+            StubURLProtocol.reset([.failure(error)])
+            let step = makeStep(policy: policy)
+            /// one call, then one call per event
+            send(step, makeModel(["a", "b", "c"], memoryOnly: true), new: true)
+            waitUntil(timeout: 1) { step.pendingCount == 0 }
+            XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "c"], "\(error)")
+            send(step, makeModel(["d"], memoryOnly: true), new: true)
+            waitUntil(timeout: 1) { step.pendingCount == 0 }
+            XCTAssertEqual(sentFiles(), ["a", "a", "a", "b", "c", "d"], "\(error)")
+
+            /// the host works again: a request that fails later gets all its attempts
+            let failure = StubURLProtocol.Reply.failure(error)
+            StubURLProtocol.reset([.status(200, [:]), failure, failure, .status(200, [:])])
+            send(step, makeModel(["e"], memoryOnly: true), new: true)
+            waitUntil(timeout: 1) { step.pendingCount == 0 }
+            send(step, makeModel(["f"], memoryOnly: true), new: true)
+            waitUntil(timeout: 1) { step.pendingCount == 0 }
+            XCTAssertEqual(sentFiles(), ["e", "f", "f", "f"], "\(error)")
+        }
+    }
+
+    func testStoredRequestsWaitForThePauseWhileMemoryOnlyOnesGo() {
+        var policy = self.policy
+        policy.minPause = 1
+        policy.jitter = 1...1
+        let failure = StubURLProtocol.Reply.status(503, [:])
+        StubURLProtocol.reset([failure, failure, failure, failure, .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["stored"]))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { fileExists("stored") }
+
+        /// neither the failure of "a" nor the delivery of "b" changes the pause
+        send(step, makeModel(["a", "b"], memoryOnly: true), new: true)
+        waitUntil(timeout: 0.5) { step.pendingCount == 1 }
+        XCTAssertEqual(sentFiles(), ["stored", "stored", "stored", "a", "b"])
+        XCTAssertTrue(fileExists("stored"))
+
+        waitUntil { step.pendingCount == 0 }
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count == 6 else {
+            return XCTFail("\(dates.count) requests")
+        }
+        XCTAssertGreaterThanOrEqual(dates[5].timeIntervalSince(dates[2]), 0.95)
+        XCTAssertLessThan(dates[5].timeIntervalSince(dates[2]), 1.8)
+    }
+
+    func testMemoryOnlyRequestsWaitWhenTheServerAsksTo() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        policy.minPause = 5
+        policy.jitter = 1...1
+        StubURLProtocol.reset([.status(503, ["Retry-After": "1"]), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"], memoryOnly: true), new: true)
+        waitUntil { self.retryDates.count == 1 }
+        send(step, makeModel(["b"], memoryOnly: true), new: true)
+
+        /// as long as the server asked, not until the end of the longer pause of the SDK
+        waitUntil(timeout: 3) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a", "b"])
+        let dates = StubURLProtocol.requests.map(\.date)
+        XCTAssertGreaterThanOrEqual(dates[1].timeIntervalSince(dates[0]), 0.95)
+        XCTAssertEqual(retryDates, [:])
+    }
+
+    func testRetryAfterReceivedDuringAPauseIsRespected() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.5
+        policy.jitter = 1...1
+        let failure = StubURLProtocol.Reply.status(503, [:])
+        StubURLProtocol.reset([failure, failure, failure, .status(503, ["Retry-After": "1"]), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["stored"]))
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { fileExists("stored") }
+
+        /// the pause of the SDK ends first, after 0.3 s
+        send(step, makeModel(["a"], memoryOnly: true), new: true)
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["stored", "stored", "stored", "a", "stored"])
+        let dates = StubURLProtocol.requests.map(\.date)
+        guard dates.count == 5 else {
+            return XCTFail("\(dates.count) requests")
+        }
+        XCTAssertGreaterThanOrEqual(dates[4].timeIntervalSince(dates[3]), 0.95)
     }
 
     func testMemoryOnlyRequestKeepsItsAttemptsAfterALongRetryAfter() {

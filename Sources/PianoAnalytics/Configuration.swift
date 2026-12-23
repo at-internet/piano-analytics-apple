@@ -193,7 +193,7 @@ public final class ConfigurationBuilder {
     /// Set an offline mode
     ///
     /// - Parameter offlineStorageMode: `always` stores events until `sendOfflineData` is called, `required` stores those that can't be delivered now,
-    /// `never` drops them
+    /// `never` drops them after a few attempts, or after a single one while the previous events could not be delivered either
     /// - Returns: updated Builder instance.
     public final func withOfflineStorageMode(_ offlineStorageMode: String) -> ConfigurationBuilder {
         if let mode = OfflineStorageMode.init(rawValue: offlineStorageMode) {

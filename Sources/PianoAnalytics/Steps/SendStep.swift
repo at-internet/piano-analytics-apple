@@ -38,6 +38,7 @@ import Network
 /// The request is sent again, and stored until then, only when it surely never went out or when the server answered 408, 429 or 5xx.
 /// A server may have processed the events before such an answer: this is the only case that may duplicate them.
 /// The events of the `never` storage mode wait in memory only and are dropped after the last attempt.
+/// They do not wait for the end of a pause, as an app kill would lose them, unless the server asked to wait.
 final class SendStep: Step {
 
     /// Timing parameters of the send queues
@@ -112,9 +113,14 @@ final class SendStep: Step {
         var pending: [Request] = []
         /// A request is being sent, or waits for its next attempt
         var busy = false
-        /// Requests kept failing: the queue waits before sending again. Nothing ends the pause early,
-        /// so a new one only begins after the timer of the previous one fired
+        /// Requests kept failing: the queue waits before sending again, except the events that must not be stored.
+        /// Nothing ends the pause early, so a new one only begins after the timer of the previous one fired
         var paused = false
+        /// The server asked to wait until then: nothing is sent to it. Kept in user defaults, as it holds after a relaunch
+        var retryDate: Date?
+        /// A request used up its attempts since the host last accepted or rejected one: the events that must not be stored
+        /// get only one attempt each, as others would pile up in memory meanwhile
+        var failing = false
         /// Pause after the next failure, reset by a delivery
         var nextPause: TimeInterval
         /// End of the last request of the backlog
@@ -129,10 +135,11 @@ final class SendStep: Step {
         /// Kept in user defaults, as an app may never run for as long as undeliveredEventLifetime
         var failureDate: Date?
 
-        init(host: String, nextPause: TimeInterval, failureDate: Date?) {
+        init(host: String, nextPause: TimeInterval, failureDate: Date?, retryDate: Date?) {
             self.host = host
             self.nextPause = nextPause
             self.failureDate = failureDate
+            self.retryDate = retryDate
         }
     }
 
@@ -407,16 +414,17 @@ final class SendStep: Step {
         if let queue = queues[host] {
             return queue
         }
-        let queue = HostQueue(host: host, nextPause: policy.minPause, failureDate: hostDates(.FailureDates)[host])
+        let queue = HostQueue(host: host, nextPause: policy.minPause,
+                              failureDate: hostDates(.FailureDates)[host], retryDate: hostDates(.RetryDates)[host])
         queues[host] = queue
-        if let retryDate = hostDates(.RetryDates)[host] {
+        if let retryDate = queue.retryDate {
             /// before the app was launched again, the server asked to wait until then.
-            /// More than the longest pause means that the clock was set back
+            /// More than the longest wait means that the clock was set back
             let remaining = retryDate.timeIntervalSinceNow
             if remaining > 0 && remaining <= policy.maxRetryAfter * policy.jitter.upperBound {
-                pause(queue, for: remaining)
+                wait(queue, for: remaining)
             } else {
-                setHostDate(nil, .RetryDates, of: host)
+                setRetryDate(nil, of: queue)
             }
         }
         return queue
@@ -443,6 +451,11 @@ final class SendStep: Step {
         }
         queue.failureDate = date
         setHostDate(date, .FailureDates, of: queue.host)
+    }
+
+    private final func setRetryDate(_ date: Date?, of queue: HostQueue) {
+        queue.retryDate = date
+        setHostDate(date, .RetryDates, of: queue.host)
     }
 
     private final func processAll() {
@@ -476,10 +489,11 @@ final class SendStep: Step {
         if let discarded = queue.pending.first(where: { $0.discarded }) {
             return discarded
         }
-        if queue.paused || offline {
+        if queue.retryDate != nil {
             return nil
         }
-        return queue.pending.first { !$0.backlog } ?? queue.pending.first
+        let ready = queue.paused || offline ? queue.pending.filter { $0.model.memoryOnly } : queue.pending
+        return ready.first { !$0.backlog } ?? ready.first
     }
 
     private final func send(_ request: Request, in queue: HostQueue) {
@@ -552,10 +566,12 @@ final class SendStep: Step {
         case .delivered:
             queue.nextPause = policy.minPause
             queue.lostRequests = 0
+            queue.failing = false
             setFailureDate(nil, of: queue)
             complete(request, in: queue)
         case .rejected:
             queue.lostRequests = 0
+            queue.failing = false
             complete(request, in: queue)
         case .lost:
             queue.lostRequests += 1
@@ -563,6 +579,7 @@ final class SendStep: Step {
             /// one connection may die at any time, but when a new one loses a request too,
             /// going on would lose the requests that wait one after the other
             if queue.lostRequests > 1 {
+                queue.failing = true
                 deleteOutdatedRequests(in: queue)
                 pause(queue, retryAfter: nil)
             }
@@ -574,13 +591,13 @@ final class SendStep: Step {
                     /// the requests behind it go first after the pause
                     queue.pending.removeAll { $0 === request }
                     queue.pending.append(request)
-                    self.keepForLater(request, in: queue)
+                    self.keepForLater(request)
                 }
                 self.pause(queue, retryAfter: retryAfter)
             }
         case .offline:
             retry(request, in: queue, after: 0) {
-                self.keepForLater(request, in: queue)
+                self.keepForLater(request)
                 self.pauseWhileOffline()
             }
         }
@@ -589,13 +606,20 @@ final class SendStep: Step {
     /// Sends the request again soon, keeping it in storage while it waits, or gives up for now after the last attempt
     private final func retry(_ request: Request, in queue: HostQueue, after minimum: TimeInterval, orGiveUp giveUp: () -> Void) {
         let delay = max(policy.retryDelay * pow(2, Double(request.attempt - 1)), minimum)
-        if request.attempt < policy.maxAttempts && delay <= policy.maxRetryDelay {
+        let lastAttempt = request.attempt >= policy.maxAttempts || (request.model.memoryOnly && queue.failing)
+        if !lastAttempt && delay <= policy.maxRetryDelay {
             restore(request)
             sendStepWorkingQueue.asyncAfter(deadline: .now() + max(jittered(delay), request.backlog ? interval : 0)) {
                 self.send(request, in: queue)
             }
         } else {
             queue.busy = false
+            if lastAttempt {
+                queue.failing = true
+                if request.model.memoryOnly {
+                    remove(request, from: queue)
+                }
+            }
             giveUp()
             processNext(queue)
         }
@@ -655,13 +679,11 @@ final class SendStep: Step {
         }
     }
 
-    /// Stores a request until the end of a pause. When its events must not be stored, it waits in memory, only as long as attempts are left
-    private final func keepForLater(_ request: Request, in queue: HostQueue) {
+    /// Stores a request until the end of a pause. When its events must not be stored, it waits in memory with the attempts it has left
+    private final func keepForLater(_ request: Request) {
         if !request.model.memoryOnly {
             request.attempt = 0
             restore(request)
-        } else if request.attempt >= policy.maxAttempts {
-            remove(request, from: queue)
         }
     }
 
@@ -670,26 +692,40 @@ final class SendStep: Step {
         let asked = jittered(min(retryAfter ?? 0, policy.maxRetryAfter))
         if asked > 0 {
             /// also holds after the app is launched again, unlike the pause the SDK chose, which may be longer
-            setHostDate(Date().addingTimeInterval(asked), .RetryDates, of: queue.host)
+            setRetryDate(Date().addingTimeInterval(asked), of: queue)
+            wait(queue, for: asked)
         }
-        let duration = max(jittered(queue.nextPause), asked)
-        queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
-        pause(queue, for: duration)
-    }
-
-    private final func pause(_ queue: HostQueue, for duration: TimeInterval) {
+        /// an event that must not be stored may fail during a pause: it does not make it longer
+        guard !queue.paused else {
+            return
+        }
         queue.paused = true
+        let duration = jittered(queue.nextPause)
+        queue.nextPause = min(queue.nextPause * 2, policy.maxPause)
         runOnce(after: duration) {
             queue.paused = false
-            queue.pending.forEach { $0.backlog = true }
-            if self.hostDates(.RetryDates)[queue.host] != nil {
-                self.setHostDate(nil, .RetryDates, of: queue.host)
-            }
-            self.processNext(queue)
+            self.resume(queue)
         }
+    }
+
+    /// Ends the wait the server asked for after the duration
+    private final func wait(_ queue: HostQueue, for duration: TimeInterval) {
+        runOnce(after: duration) {
+            self.setRetryDate(nil, of: queue)
+            self.resume(queue)
+        }
+    }
+
+    /// The requests held back until now go out spread out
+    private final func resume(_ queue: HostQueue) {
+        queue.pending.forEach { $0.backlog = true }
+        processNext(queue)
     }
 
     private final func pauseWhileOffline() {
+        guard !offline else {
+            return
+        }
         offline = true
         offlineID += 1
         let id = offlineID
