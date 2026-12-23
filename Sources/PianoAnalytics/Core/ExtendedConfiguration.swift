@@ -32,12 +32,14 @@ extension PA {
         
         /// Create custom URLSession
         ///
-        /// Called once, before the first request. The SDK sends all requests through the returned session and never invalidates it.
-        /// The session must stay valid for the lifetime of the app: creating a request on an invalidated session raises an exception.
-        /// When set, `configureURLSession` is not used.
-        /// The SDK can't make this session open a new connection, so an event sent over a connection that died is lost,
-        /// and with HTTP/2 so may be the next ones, until the session notices.
-        /// Prefer `configureURLSession` when a session configuration is enough.
+        /// Called before the first request to each host, and again when the SDK needs a new connection: when the last request to the host
+        /// started more than 30 s ago, was lost, or was answered with a 421.
+        /// Return a new session each time. The SDK invalidates the previous one once no host uses it any more.
+        /// An app may also return the same session every time: the SDK never invalidates it, and it must stay valid for the lifetime of the app,
+        /// as creating a request on an invalidated session raises an exception. But then the SDK can't make it open a new connection:
+        /// an event sent over a connection that died is lost, and with HTTP/2 so may be the next ones, until the session notices.
+        /// With several collect domains on one address, a server may also refuse the events to one of them.
+        /// When set, `configureURLSession` is not used. Prefer `configureURLSession` when a session configuration is enough.
         /// The timeouts of the session apply: see `configureURLSession`.
         public var urlSession: (() -> URLSession)? = nil
 

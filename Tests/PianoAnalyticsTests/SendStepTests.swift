@@ -335,6 +335,8 @@ class SendStepTests: XCTestCase {
 
     private var directory: URL!
     private let userDefaults = MemoryUserDefaults()
+    /// Host of the requests of makeModel, as the queues name it
+    private let collectHost = "collect.test:"
 
     private let policy = SendStep.Policy(
         requestTimeout: 30,
@@ -469,7 +471,7 @@ class SendStepTests: XCTestCase {
         for code in [200, 204, 302] {
             XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .delivered, "\(code)")
         }
-        for code in [408, 429, 500, 502, 503, 504] {
+        for code in [408, 421, 429, 500, 502, 503, 504] {
             XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .notDelivered(retryAfter: nil), "\(code)")
         }
         for code in [400, 401, 403, 404, 413] {
@@ -534,7 +536,7 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(policy.jitter, 1...1.5)
         XCTAssertEqual(PA.ExtendedConfiguration().undeliveredEventLifetime, 86_400)
 
-        let configuration = SendStep(ec: PA.ExtendedConfiguration(), userDefaults: userDefaults).currentSession.configuration
+        let configuration = SendStep(ec: PA.ExtendedConfiguration(), userDefaults: userDefaults).sessionConfiguration
         XCTAssertEqual(configuration.timeoutIntervalForRequest, 30)
         XCTAssertEqual(configuration.timeoutIntervalForResource, 120)
     }
@@ -885,13 +887,12 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.first?.timeout, 5)
     }
 
-    func testCustomSessionIsCreatedOnceAndNotInvalidated() {
+    func testSessionAnAppAlwaysReturnsIsNotInvalidated() {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
         let appSession = URLSession(configuration: config)
         let lock = NSLock()
         var created = 0
-        /// an idle time does not replace a session of the app
         var policy = self.policy
         policy.maxIdleTime = 0.05
         let step = makeStep(policy: policy) { ec in
@@ -909,7 +910,7 @@ class SendStepTests: XCTestCase {
         send(step, makeModel(["b"]))
         waitUntil { StubURLProtocol.requests.count == 2 }
         lock.lock()
-        XCTAssertEqual(created, 1)
+        XCTAssertEqual(created, 2)
         lock.unlock()
 
         /// creating a task on an invalidated session raises an exception
@@ -918,6 +919,65 @@ class SendStepTests: XCTestCase {
             appRequest.fulfill()
         }.resume()
         wait(for: [appRequest], timeout: 5)
+    }
+
+    func testAppIsAskedForANewSessionAfterIdleTime() throws {
+        var policy = self.policy
+        policy.maxIdleTime = 0.3
+        let server = try LocalServer(.answerOnce)
+        waitUntil { server.port != nil }
+        let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+        let step = makeStep(policy: policy) { ec in
+            ec.urlSession = {
+                let config = URLSessionConfiguration.ephemeral
+                config.connectionProxyDictionary = [:]
+                return URLSession(configuration: config)
+            }
+        }
+        send(step, makeModel(["a"], host: "http://\(host)"))
+        waitUntil { server.requests == 1 }
+        waitUntil { step.pendingCount == 0 }
+        let first = step.currentSession(of: host)
+        Thread.sleep(forTimeInterval: 0.5)
+
+        /// over the first connection, which is dead by now, "b" would be lost
+        send(step, makeModel(["b"], host: "http://\(host)"))
+        waitUntil { server.requests == 2 }
+        waitUntil { step.pendingCount == 0 }
+        withExtendedLifetime(first) {
+            waitUntil(timeout: 2) { server.closedConnections == 1 }
+        }
+    }
+
+    func testAppSessionStaysValidWhileAnotherHostUsesIt() {
+        var policy = self.policy
+        policy.maxIdleTime = 0.4
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let shared = URLSession(configuration: config)
+        let lock = NSLock()
+        var created = 0
+        let step = makeStep(policy: policy) { ec in
+            ec.urlSession = {
+                lock.lock()
+                defer { lock.unlock() }
+                created += 1
+                return created <= 2 ? shared : URLSession(configuration: config)
+            }
+        }
+        send(step, makeModel(["a1"], host: "https://a.test"))
+        waitUntil { step.pendingCount == 0 }
+        Thread.sleep(forTimeInterval: 0.5)
+        send(step, makeModel(["b1"], host: "https://b.test"))
+        waitUntil { step.pendingCount == 0 }
+
+        /// the host of "a" gets a new session, that of "b" still uses the first one: a request on an invalidated session raises an exception
+        send(step, makeModel(["a2"], host: "https://a.test"))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertFalse(step.currentSession(of: "a.test:") === shared)
+        send(step, makeModel(["b2"], host: "https://b.test"))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a1", "b1", "a2", "b2"])
     }
 
     // MARK: Failures
@@ -983,10 +1043,10 @@ class SendStepTests: XCTestCase {
         waitUntil { server.port != nil }
         let host = "http://127.0.0.1:\(try XCTUnwrap(server.port))"
         let step = makeStep(policy: policy, stub: false)
-        let first = step.currentSession
         send(step, makeModel(["a"], host: host))
         waitUntil { server.requests == 1 }
         waitUntil { step.pendingCount == 0 }
+        let first = step.currentSession(of: "127.0.0.1:\(try XCTUnwrap(server.port))")
         Thread.sleep(forTimeInterval: 0.5)
 
         /// over the first connection, which is dead by now, "b" would be lost
@@ -1032,34 +1092,38 @@ class SendStepTests: XCTestCase {
         policy.maxIdleTime = 0.3
         StubURLProtocol.reset([.status(200, [:])], delay: 0.5)
         let step = makeStep(policy: policy)
-        let session = step.currentSession
         send(step, makeModel(["a", "b"]))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        let session = step.currentSession(of: collectHost)
 
         waitUntil { StubURLProtocol.requests.count == 2 }
-        XCTAssertFalse(step.currentSession === session)
+        XCTAssertFalse(step.currentSession(of: collectHost) === session)
         waitUntil { step.pendingCount == 0 }
     }
 
-    func testRenewingTheSessionDoesNotStopOtherRequests() {
+    func testEachHostHasItsOwnSession() {
+        /// over HTTP/2, a shared session could send the requests to one host over the connection to the other one
         var policy = self.policy
         policy.maxIdleTime = 0.1
         let step = makeStep(policy: policy)
         send(step, makeModel(["b1"], host: "https://b.test"))
         waitUntil { StubURLProtocol.requests.count == 1 }
         waitUntil { step.pendingCount == 0 }
+        let first = step.currentSession(of: "b.test:")
         Thread.sleep(forTimeInterval: 0.2)
 
-        /// no connection to the host of "a" is open yet
-        let session = step.currentSession
         StubURLProtocol.reset([.status(200, [:])], delay: 1)
         send(step, makeModel(["a"], host: "https://a.test"))
         waitUntil { StubURLProtocol.requests.count == 1 }
-        XCTAssertTrue(step.currentSession === session)
+        let session = step.currentSession(of: "a.test:")
+        XCTAssertNotNil(session)
+        XCTAssertFalse(session === first)
 
-        /// "b2" renews the session while "a" is being sent: the connection to its own host has been idle
+        /// "b2" gets a new session while "a" is being sent, which goes on
         send(step, makeModel(["b2"], host: "https://b.test"))
         waitUntil { StubURLProtocol.requests.count == 2 }
-        XCTAssertFalse(step.currentSession === session)
+        XCTAssertFalse(step.currentSession(of: "b.test:") === first)
+        XCTAssertTrue(step.currentSession(of: "a.test:") === session)
         settle()
         XCTAssertEqual(step.pendingCount, 2)
         waitUntil { step.pendingCount == 0 }
@@ -1070,31 +1134,51 @@ class SendStepTests: XCTestCase {
         /// over HTTP/2 the requests that follow would go out on the connection that lost the first one
         StubURLProtocol.reset([.failure(.timedOut), .status(200, [:])])
         let step = makeStep()
-        let first = step.currentSession
         send(step, makeModel(["a"]))
         waitUntil { step.pendingCount == 0 }
+        let first = step.currentSession(of: collectHost)
 
         send(step, makeModel(["b"]))
         waitUntil { step.pendingCount == 0 }
-        let second = step.currentSession
+        let second = step.currentSession(of: collectHost)
+        XCTAssertNotNil(first)
         XCTAssertFalse(second === first)
 
         /// after an answer the connection is good
         send(step, makeModel(["c"]))
         waitUntil { step.pendingCount == 0 }
-        XCTAssertTrue(step.currentSession === second)
+        XCTAssertTrue(step.currentSession(of: collectHost) === second)
         XCTAssertEqual(sentFiles(), ["a", "b", "c"])
+    }
+
+    func testRequestToTheWrongServerIsSentAgainOverANewSession() {
+        /// a 421 means that the server behind this connection does not serve the host: the events were not processed
+        var policy = self.policy
+        policy.retryDelay = 0.3
+        StubURLProtocol.reset([.status(421, [:]), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a"]))
+        waitUntil { fileExists("a") && StubURLProtocol.requests.count == 1 }
+        let first = step.currentSession(of: collectHost)
+
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a"])
+        XCTAssertNotNil(first)
+        XCTAssertFalse(step.currentSession(of: collectHost) === first)
     }
 
     func testRejectedRequestKeepsTheSession() {
         StubURLProtocol.reset([.status(400, [:]), .status(200, [:])])
         let step = makeStep()
-        let session = step.currentSession
-        send(step, makeModel(["a", "b"]))
+        send(step, makeModel(["a"]))
+        waitUntil { step.pendingCount == 0 }
+        let session = step.currentSession(of: collectHost)
+        send(step, makeModel(["b"]))
 
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(sentFiles(), ["a", "b"])
-        XCTAssertTrue(step.currentSession === session)
+        XCTAssertNotNil(session)
+        XCTAssertTrue(step.currentSession(of: collectHost) === session)
     }
 
     func testLostRequestsInARowPauseTheHost() {

@@ -26,7 +26,7 @@
 import Foundation
 import Network
 
-/// Sends stored requests over a long lived URLSession: one at a time per host.
+/// Sends stored requests over long lived URLSessions, one per host: one request at a time per host.
 /// Events just tracked go first, one after the other. The backlog, i.e. events stored earlier or held back by a pause,
 /// follows in storage order, spread out: each of its requests waits for `offlineSendInterval` after the previous one.
 /// A request the server or the network keeps failing moves to the end of its host queue, which pauses for a while,
@@ -35,8 +35,8 @@ import Network
 /// While the device is offline, every queue pauses.
 ///
 /// The stored file of a request is deleted right before the request goes out, so that an app kill can't make it go out twice.
-/// The request is sent again, and stored until then, only when it surely never went out or when the server answered 408, 429 or 5xx.
-/// A server may have processed the events before such an answer: this is the only case that may duplicate them.
+/// The request is sent again, and stored until then, only when it surely never went out or when the server answered 408, 421, 429 or 5xx.
+/// A server may have processed the events before a 5xx: this is the only case that may duplicate them.
 /// The events of the `never` storage mode wait in memory only and are dropped after the last attempt.
 /// They do not wait for the end of a pause, as an app kill would lose them, unless the server asked to wait.
 final class SendStep: Step {
@@ -65,7 +65,7 @@ final class SendStep: Step {
     enum Outcome: Equatable {
         /// Server accepted the events
         case delivered
-        /// The events never went out, or the server asks to send them again with a 408, 429 or 5xx
+        /// The events never went out, or the server asks to send them again with a 408, 421, 429 or 5xx
         case notDelivered(retryAfter: TimeInterval?)
         /// The device has no usable network: the request did not go out
         case offline
@@ -110,6 +110,11 @@ final class SendStep: Step {
     private final class HostQueue {
         /// "host:port"
         let host: String
+        /// Not shared with other hosts: over HTTP/2, URLSession uses one connection for hosts with the same address and certificate,
+        /// and some servers refuse the requests to the other host with a 421
+        var session: URLSession?
+        /// A request was lost, or refused with a 421: over HTTP/2, the next ones would use the same connection
+        var needsNewSession = false
         var pending: [Request] = []
         /// A request is being sent, or waits for its next attempt
         var busy = false
@@ -203,9 +208,14 @@ final class SendStep: Step {
 
     // MARK: Queue state, accessed on sendStepWorkingQueue only
 
-    /// Shared by all requests so connections are reused. A session of the app is never invalidated,
-    /// one made by the SDK is replaced after an idle time or a lost request
-    private final lazy var session: URLSession = makeSession()
+    /// Of the sessions made by the SDK, once the app changed it
+    final lazy var sessionConfiguration: URLSessionConfiguration = {
+        let sessionConfig = URLSessionConfiguration.default
+        sessionConfig.timeoutIntervalForRequest = policy.requestTimeout
+        sessionConfig.timeoutIntervalForResource = policy.resourceTimeout
+        extendedConfiguration.configureURLSession?(sessionConfig)
+        return sessionConfig
+    }()
     /// By "host:port"
     private final var queues: [String: HostQueue] = [:]
     /// The device is offline: every queue pauses until the next flush, or for a while
@@ -253,7 +263,7 @@ final class SendStep: Step {
             switch response.statusCode {
             case 200...399:
                 return .delivered
-            case 408, 429, 500...599:
+            case 408, 421, 429, 500...599:
                 return .notDelivered(retryAfter: retryAfter(response))
             default:
                 /// other 4xx: the request itself is wrong and fails the same way every time
@@ -287,9 +297,9 @@ final class SendStep: Step {
         return sendStepWorkingQueue.sync { queues.values.reduce(0) { $0 + $1.pending.count } }
     }
 
-    /// Session of the next request, for tests
-    var currentSession: URLSession {
-        return sendStepWorkingQueue.sync { session }
+    /// Session of the last request to "host:port", for tests
+    func currentSession(of host: String) -> URLSession? {
+        return sendStepWorkingQueue.sync { queues[host]?.session }
     }
 
     /// The stored requests that are not in a queue yet. One sent since the storage was read is in no queue any more, but its file is gone
@@ -318,34 +328,24 @@ final class SendStep: Step {
         return formatter.date(from: value).map { max($0.timeIntervalSinceNow, 0) }
     }
 
-    private final func makeSession() -> URLSession {
-        if let urlSession = extendedConfiguration.urlSession {
-            return urlSession()
-        }
-        let sessionConfig = URLSessionConfiguration.default
-        sessionConfig.timeoutIntervalForRequest = policy.requestTimeout
-        sessionConfig.timeoutIntervalForResource = policy.resourceTimeout
-        extendedConfiguration.configureURLSession?(sessionConfig)
-        return URLSession(configuration: sessionConfig)
-    }
-
-    /// A request sent over a dead connection fails as if it had gone out, so it could not be sent again.
-    /// After such a loss, HTTP/2 sends the next requests over the same connection.
-    /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones.
-    /// A session of the app is left as it is
-    private final func renewSession(before queue: HostQueue) {
-        guard extendedConfiguration.urlSession == nil, let lastDate = queue.lastRequestDate else {
-            return
-        }
+    /// The session of the next request, a new one when the open connection may be dead: a request sent over it would fail
+    /// as if it had gone out, so it could not be sent again.
+    /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones
+    private final func session(for queue: HostQueue) -> URLSession {
+        let oldSession = queue.session
         /// a negative time means that the clock was set back: the idle time is unknown
-        let usedRecently = (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastDate))
-        guard !usedRecently || queue.lostRequests > 0 else {
-            return
+        if let session = oldSession, let lastDate = queue.lastRequestDate, !queue.needsNewSession,
+           (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastDate)) {
+            return session
         }
-        let oldSession = session
-        session = URLSession(configuration: oldSession.configuration)
-        /// requests being sent to other hosts go on
-        oldSession.finishTasksAndInvalidate()
+        let session = extendedConfiguration.urlSession?() ?? URLSession(configuration: sessionConfiguration)
+        queue.session = session
+        queue.needsNewSession = false
+        /// an app may return the same session every time, or for several hosts: it must stay valid as long as it is used
+        if let oldSession = oldSession, !queues.values.contains(where: { $0.session === oldSession }) {
+            oldSession.finishTasksAndInvalidate()
+        }
+        return session
     }
 
     private final func makeURLRequest(_ request: Request) -> URLRequest? {
@@ -364,8 +364,7 @@ final class SendStep: Step {
             return nil
         }
 
-        /// an explicit request timeout overrides the session one, so take it from the session
-        var urlRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: session.configuration.timeoutIntervalForRequest)
+        var urlRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         if request.userAgent != "" {
             urlRequest.setValue(request.userAgent, forHTTPHeaderField: "User-Agent")
         }
@@ -501,8 +500,16 @@ final class SendStep: Step {
             complete(request, in: queue)
             return
         }
-        /// runs code of the app, which may take long: the file must still be there if the app is killed meanwhile
-        let urlRequest = makeURLRequest(request)
+        /// both calls run code of the app, which may take long: the file must still be there if the app is killed meanwhile
+        guard var urlRequest = makeURLRequest(request) else {
+            /// it can never be sent
+            _ = request.claimed || claim(request.key)
+            complete(request, in: queue)
+            return
+        }
+        let session = self.session(for: queue)
+        /// an explicit request timeout overrides the session one, so take it from the session
+        urlRequest.timeoutInterval = session.configuration.timeoutIntervalForRequest
         if !request.claimed {
             /// the file is already gone when another flush sent it or offline data was deleted
             guard claim(request.key) else {
@@ -511,20 +518,16 @@ final class SendStep: Step {
             }
             request.claimed = true
         }
-        guard let urlRequest = urlRequest else {
-            complete(request, in: queue)
-            return
-        }
 
         startPathMonitor()
-        renewSession(before: queue)
         queue.lastRequestDate = Date()
         request.attempt += 1
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
-                if response is HTTPURLResponse {
+                if let response = response as? HTTPURLResponse {
                     queue.lostRequests = 0
+                    queue.needsNewSession = response.statusCode == 421
                 }
                 let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted, hasNetwork: self.hasNetwork())
                 self.handle(outcome, of: request, in: queue)
@@ -578,6 +581,7 @@ final class SendStep: Step {
             complete(request, in: queue)
         case .lost:
             queue.lostRequests += 1
+            queue.needsNewSession = true
             remove(request, from: queue)
             /// one connection may die at any time, but when a new one loses a request too,
             /// going on would lose the requests that wait one after the other
