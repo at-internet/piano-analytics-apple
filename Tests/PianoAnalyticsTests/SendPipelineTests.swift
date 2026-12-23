@@ -325,6 +325,25 @@ class SendPipelineTests: XCTestCase {
         XCTAssertEqual(files(), [])
     }
 
+    func testOptoutDropsEventsKeptInMemoryOnly() {
+        StubURLProtocol.reset([.failure(.notConnectedToInternet)])
+        start(.Never, sendEventWhenOptout: false, minPause: 1)
+        /// one call, two requests: the first one is dropped after its attempts, the other one waits for the network
+        let model = Model()
+        model.events = (0..<60).map { Event("event\($0)") }
+        push(.SendEvents, model)
+        waitUntil { StubURLProtocol.requests.count == 3 }
+        waitUntil { sendStep.pendingCount == 1 }
+        XCTAssertEqual(files(), [])
+
+        StubURLProtocol.reset([.status(200, [:])])
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+        waitUntil { sendStep.pendingCount == 0 }
+        /// until after the pause
+        Thread.sleep(forTimeInterval: 1.7)
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+    }
+
     func testOptoutKeepsUnsentEventsWhenEventsAreStillSent() {
         StubURLProtocol.reset([.failure(.notConnectedToInternet)])
         start(.Required)
@@ -486,5 +505,18 @@ class WorkingQueueTests: XCTestCase {
             "ConfigurationStep", "VisitorIDStep", "CrashHandlingStep", "CustomerContextPropertiesStep", "LifecycleStep", "InternalContextPropertiesStep",
             "UsersStep", "OnBeforeBuildCallStep", "PrivacyStep", "BuildStep", "StorageStep", "OnBeforeSendCallStep", "SendStep"
         ])
+    }
+
+    func testStepsOfTheSDKShareOneSendQueue() throws {
+        let extendedConfiguration = PA.ExtendedConfiguration()
+        let sendStep = SendStep.shared(extendedConfiguration)
+        /// each instance of the SDK has its own working queue
+        for _ in 0..<2 {
+            let steps = WorkingQueue(extendedConfiguration).steps
+            XCTAssertTrue(steps.last as? SendStep === sendStep)
+            /// with another one, the app would get events that are already queued
+            XCTAssertTrue(try XCTUnwrap(steps.compactMap { $0 as? OnBeforeSendCallStep }.first).sendStep === sendStep)
+            XCTAssertTrue(steps.compactMap { $0 as? StorageStep }.first === StorageStep.shared)
+        }
     }
 }

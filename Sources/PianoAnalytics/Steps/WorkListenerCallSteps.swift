@@ -62,7 +62,7 @@ final class OnBeforeSendCallStep: Step {
 
     // MARK: Constructors
 
-    private final let sendStep: SendStep
+    final let sendStep: SendStep
 
     init(_ sendStep: SendStep) {
         self.sendStep = sendStep

@@ -168,7 +168,8 @@ final class StorageStep: Step {
 
     // MARK: Private methods
 
-    private final func getDocumentsDirectory() -> URL? {
+    /// Must not change: events stored by earlier versions would never be sent
+    final func getDocumentsDirectory() -> URL? {
         if let directory = directory {
             return directory
         }
