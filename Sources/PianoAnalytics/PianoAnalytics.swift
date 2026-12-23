@@ -179,6 +179,9 @@ public final class PianoAnalytics {
     /// After an opt-out through PianoConsents, they are deleted on the next event or `sendOfflineData` call.
     /// PianoConsents must be initialized before these calls: until then, the SDK does not know the choice of the visitor.
     ///
+    /// Any call counts as a choice of the visitor. To send nothing until the visitor makes one, set the default mode
+    /// with `ConfigurationBuilder.withPrivacyDefaultMode` instead: it does not delete events.
+    ///
     /// - Parameter mode: a privacy visitor mode
     public final func privacySetMode(_ mode: String) {
         let privacyModel = PrivacyModel(
@@ -395,7 +398,10 @@ public final class PianoAnalytics {
 
     /// Delete offline data stored on device and keep only remaining days
     ///
-    /// - Parameter remaining: age of data which have to be kept (in days)
+    /// Events tracked just before this call and not sent yet are deleted too, even when the device is online,
+    /// unless `remaining` keeps them.
+    ///
+    /// - Parameter remaining: age of data which have to be kept (in days). Without it, everything is deleted
     public final func deleteOfflineData(remaining: Int? = nil) {
         let m = Model()
         m.storageDaysRemaining = remaining
