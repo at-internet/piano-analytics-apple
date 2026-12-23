@@ -254,7 +254,8 @@ final class SendStep: Step {
             }
         }
 
-        let code = (error as? URLError)?.code
+        let error = error as? URLError
+        let code = error?.code
         let notSent: Bool
         if let requestStarted = requestStarted {
             notSent = !requestStarted
@@ -266,8 +267,10 @@ final class SendStep: Step {
             return .lost
         }
         if let code = code, OfflineErrors.contains(code) {
-            /// iOS also gives this error for a host it blocks as a tracker, while other hosts can be reached
-            return code == .notConnectedToInternet && hasNetwork ? .notDelivered(retryAfter: nil) : .offline
+            /// iOS also gives this error for a host it blocks as a tracker, while other hosts can be reached.
+            /// With a reason, the app has a network that its session must not use, e.g. a cellular one: no host can be reached
+            let hostBlocked = code == .notConnectedToInternet && hasNetwork && error?.networkUnavailableReason == nil
+            return hostBlocked ? .notDelivered(retryAfter: nil) : .offline
         }
         return .notDelivered(retryAfter: nil)
     }

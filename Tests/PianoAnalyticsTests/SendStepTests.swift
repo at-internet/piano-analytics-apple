@@ -33,6 +33,12 @@ final class StubURLProtocol: URLProtocol {
     enum Reply {
         case status(Int, [String: String])
         case failure(URLError.Code)
+        /// The only networks are of a kind the session must not use
+        case restricted(URLError.NetworkUnavailableReason)
+
+        static func restrictedError(_ reason: URLError.NetworkUnavailableReason) -> URLError {
+            return URLError(.notConnectedToInternet, userInfo: [NSURLErrorNetworkUnavailableReasonKey: reason.rawValue])
+        }
     }
 
     struct Record {
@@ -161,6 +167,8 @@ final class StubURLProtocol: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
         case .failure(let code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
+        case .restricted(let reason):
+            client?.urlProtocol(self, didFailWithError: Reply.restrictedError(reason))
         }
     }
 }
@@ -489,6 +497,14 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(outcomeWithNetwork(.notConnectedToInternet, started: nil), .notDelivered(retryAfter: nil))
         XCTAssertEqual(outcomeWithNetwork(.notConnectedToInternet, started: true), .lost)
         XCTAssertEqual(outcomeWithNetwork(.dataNotAllowed, started: false), .offline)
+
+        /// the app has a network, but of a kind its session must not use: no host can be reached
+        for reason: URLError.NetworkUnavailableReason in [.cellular, .expensive, .constrained] {
+            let error = StubURLProtocol.Reply.restrictedError(reason)
+            for started in [false, nil] {
+                XCTAssertEqual(SendStep.outcome(response: nil, error: error, requestStarted: started, hasNetwork: true), .offline, "\(reason)")
+            }
+        }
     }
 
     func testDefaultTimings() {
@@ -1731,6 +1747,25 @@ class SendStepTests: XCTestCase {
         waitUntil(timeout: 0.2) { self.sentFiles().contains(other) }
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(blocked.filter { fileExists($0) }, [])
+    }
+
+    func testNetworkTheSessionMustNotUseIsNotTakenForABlockedHost() {
+        /// e.g. on a cellular network, when the app only lets the SDK use Wi-Fi
+        StubURLProtocol.reset([.restricted(.cellular)])
+        failureDates = ["collect.test:": Date().addingTimeInterval(-1.5 * 86_400)]
+        let step = makeStep(hasNetwork: true)
+        let old = fileName(daysAgo: 2)
+        send(step, makeModel([old]))
+
+        /// the event is kept until the next Wi-Fi, however long it takes
+        waitUntil { StubURLProtocol.requests.count >= 6 }
+        waitUntil { fileExists(old) }
+        XCTAssertEqual(step.pendingCount, 1)
+
+        StubURLProtocol.reset([.status(200, [:])])
+        send(step, makeModel(["new"]), new: true)
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        XCTAssertEqual(Set(sentFiles()), ["new", old])
     }
 
     func testTheSystemTellsWhetherTheAppHasANetwork() {
