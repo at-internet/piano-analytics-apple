@@ -255,6 +255,10 @@ public final class ConfigurationBuilder {
 
     /// Set a new encryption mode
     ///
+    /// `ifCompatible` encrypts stored events when the keychain gives a key, and stores them in plain text otherwise. `none` never encrypts them.
+    /// With `force` and no key, e.g. before the first unlock of the device, events are neither stored nor sent, even online:
+    /// the SDK sends an event from its stored file.
+    ///
     /// - Parameter offlineEncryptionMode: an encryption mode for at-rest data
     /// - Returns: updated Builder instance.
     public final func withOfflineEncryptionMode(_ offlineEncryptionMode: String) -> ConfigurationBuilder {
@@ -277,6 +281,8 @@ public final class ConfigurationBuilder {
     /// When it is off, the events of a visitor who opted out are not sent, and those recorded before but not sent yet are deleted:
     /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents.
     /// When opting out is only the default mode, events are not sent either, but those recorded before are kept.
+    /// An app that uses PianoConsents must initialize it before the first event and the first `sendOfflineData` call after each launch:
+    /// until then, the SDK does not know the choice of the visitor and may send the events of one who opted out.
     ///
     /// - Parameter sendEventWhenOptout: allow hit sending
     /// - Returns: updated Builder instance.
@@ -313,6 +319,7 @@ public final class ConfigurationBuilder {
     ///
     /// It spreads out the events stored earlier and those held back by a pause after failures.
     /// New events do not wait for it: they are sent first, one after the other.
+    /// Only while a stored event is being retried do they wait for its next attempt, which comes after this interval at the earliest.
     ///
     /// - Parameter offlineSendInterval: minimum time between two requests with such events to the same host, in milliseconds
     /// - Returns: updated Builder instance.

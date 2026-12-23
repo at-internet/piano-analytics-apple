@@ -177,6 +177,7 @@ public final class PianoAnalytics {
     ///
     /// When the visitor opts out and `sendEventWhenOptout` is off, the events that are not sent yet are deleted.
     /// After an opt-out through PianoConsents, they are deleted on the next event or `sendOfflineData` call.
+    /// PianoConsents must be initialized before these calls: until then, the SDK does not know the choice of the visitor.
     ///
     /// - Parameter mode: a privacy visitor mode
     public final func privacySetMode(_ mode: String) {
@@ -376,6 +377,7 @@ public final class PianoAnalytics {
     ///
     /// When the visitor opted out and `sendEventWhenOptout` is off, it is deleted instead.
     /// When opting out is only the default mode, it is neither sent nor deleted.
+    /// An app that uses PianoConsents must initialize it before this call: until then, the SDK does not know the choice of the visitor.
     ///
     /// - Parameter config: custom config used only for this action
     /// - Parameter p: protocol to leave customer handling

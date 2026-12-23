@@ -38,11 +38,14 @@ extension PA {
         /// The SDK can't make this session open a new connection, so an event sent over a connection that died is lost,
         /// and with HTTP/2 so may be the next ones, until the session notices.
         /// Prefer `configureURLSession` when a session configuration is enough.
+        /// The timeouts of the session apply: see `configureURLSession`.
         public var urlSession: (() -> URLSession)? = nil
 
         /// Configure URL session
         ///
         /// Called once, before the first request, with a configuration that has a 30 s request timeout and a 120 s resource timeout.
+        /// Shorter timeouts may lose events on slow networks: an event whose request times out after it started going out is not sent again,
+        /// as the server may have processed it. Up to version 3.2, `timeoutIntervalForRequest` had no effect.
         public var configureURLSession: ((URLSessionConfiguration) -> Void)? = nil
         
         /// How long the SDK keeps trying to deliver events after sending to their host failed while the device is online, in seconds
