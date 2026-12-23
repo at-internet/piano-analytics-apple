@@ -1104,6 +1104,19 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "b", "c", "d", "e", "f"])
     }
 
+    func testServerErrorBetweenLostRequestsDoesNotPauseTheHost() {
+        var policy = self.policy
+        policy.minPause = 5
+        let lost = StubURLProtocol.Reply.failure(.networkConnectionLost)
+        StubURLProtocol.reset([lost, .status(503, [:]), lost, .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a", "b", "c"]))
+
+        /// the connection works, even if the server can't process the events now
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "b", "b", "c"])
+    }
+
     func testRequestsInARowShareAConnection() throws {
         let server = try LocalServer(.answerOnce)
         waitUntil { server.port != nil }

@@ -129,7 +129,7 @@ final class SendStep: Step {
         var spacing = false
         /// Start of the last request. Its end may be handled long after its connection was used, when the app was suspended meanwhile
         var lastRequestDate: Date?
-        /// Requests lost since the host last accepted or rejected one
+        /// Requests lost since the host last answered
         var lostRequests = 0
         /// Date of a failure since the last delivery: the requests created before it have been waiting for the host at least since then.
         /// Kept in user defaults, as an app may never run for as long as undeliveredEventLifetime
@@ -523,6 +523,9 @@ final class SendStep: Step {
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
+                if response is HTTPURLResponse {
+                    queue.lostRequests = 0
+                }
                 let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted, hasNetwork: self.hasNetwork())
                 self.handle(outcome, of: request, in: queue)
             }
@@ -567,12 +570,10 @@ final class SendStep: Step {
         switch outcome {
         case .delivered:
             queue.nextPause = policy.minPause
-            queue.lostRequests = 0
             queue.failing = false
             setFailureDate(nil, of: queue)
             complete(request, in: queue)
         case .rejected:
-            queue.lostRequests = 0
             queue.failing = false
             complete(request, in: queue)
         case .lost:
