@@ -46,10 +46,13 @@ class SendPipelineTests: XCTestCase {
 
     private final class Callback: PianoAnalyticsWorkProtocol {
         private let result: Bool
+        private let deletesFiles: Bool
         private(set) var stored: [BuiltModel] = []
 
-        init(_ result: Bool = true) {
+        /// - Parameter deletesFiles: as an app that sends the events by itself
+        init(_ result: Bool = true, deletesFiles: Bool = false) {
             self.result = result
+            self.deletesFiles = deletesFiles
         }
 
         func onBeforeBuild(model: inout Model) -> Bool {
@@ -58,6 +61,9 @@ class SendPipelineTests: XCTestCase {
 
         func onBeforeSend(built: BuiltModel?, stored: [String: BuiltModel]?) -> Bool {
             self.stored = stored.map { Array($0.values) } ?? []
+            if deletesFiles {
+                stored?.keys.compactMap { URL(string: $0) }.forEach { try? FileManager.default.removeItem(at: $0) }
+            }
             return result
         }
     }
@@ -320,6 +326,22 @@ class SendPipelineTests: XCTestCase {
     }
 
     // MARK: Opt-out
+
+    func testEventWhoseFileTheAppDeletedIsNotSent() {
+        for mode: OfflineStorageMode in [.Required, .Never] {
+            StubURLProtocol.reset([.status(200, [:])])
+            start(mode)
+            let callback = Callback(deletesFiles: true)
+            track("event", callback)
+            XCTAssertEqual(callback.stored.count, 1, "\(mode)")
+            waitUntil { sendStep.pendingCount == 0 }
+            /// sent after it, on the same queue
+            track("next")
+            waitUntil { sendStep.pendingCount == 0 }
+            XCTAssertEqual(StubURLProtocol.requests.count, 1, "\(mode)")
+            XCTAssertEqual(StubURLProtocol.requests.first?.body.contains("\"next\""), true, "\(mode)")
+        }
+    }
 
     func testOptoutDeletesUnsentEvents() {
         StubURLProtocol.reset([.failure(.notConnectedToInternet)])
