@@ -282,6 +282,8 @@ final class LocalServer {
                 return
             }
             self.didReceive()
+            /// after an answer that comes at once, URLSession sometimes closes the connection instead of using it again
+            Thread.sleep(forTimeInterval: 0.02)
             connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
                     if data == nil {
