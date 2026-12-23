@@ -280,9 +280,7 @@ public final class ConfigurationBuilder {
     ///
     /// When it is off, the events of a visitor who opted out are not sent, and those recorded before but not sent yet are deleted:
     /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents.
-    /// When opting out is only the default mode, events are not sent either, but those recorded before are kept:
-    /// to send nothing until the visitor makes a choice, use `withPrivacyDefaultMode`, not `privacySetMode`.
-    /// Events tracked while nothing is sent are dropped, even if the visitor accepts later.
+    /// When opting out is only the default mode, events are not sent either, but those recorded before are kept, see `withPrivacyDefaultMode`.
     /// An app that uses PianoConsents must initialize it before the first event and the first `sendOfflineData` call after each launch:
     /// until then, the SDK does not know the choice of the visitor and may send the events of one who opted out.
     ///
@@ -310,6 +308,12 @@ public final class ConfigurationBuilder {
     }
     
     /// Set a new privacy default mode
+    ///
+    /// It applies until the visitor makes a choice. With `optout`, and `enableSendEventWhenOptout` off, nothing is sent until then:
+    /// events tracked meanwhile are dropped, even if the visitor accepts later, but those recorded before are kept.
+    ///
+    /// It has no effect when PianoConsents requires consents: until the visitor makes a choice, events are sent in `no-consent` mode.
+    /// To drop them instead, call `privacyExcludeEvents(["*"], privacyModes: ["no-consent"])` before the first event after each launch.
     ///
     /// - Parameter privacyDefaultMode: name of the privacy mode to set by default
     /// - Returns: updated Builder instance.

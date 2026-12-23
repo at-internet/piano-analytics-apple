@@ -490,6 +490,26 @@ class SendPipelineTests: XCTestCase {
         waitUntil { sendStep.pendingCount == 0 }
     }
 
+    func testDefaultModeDoesNotApplyWhenPianoConsentsRequiresConsents() throws {
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        start(.Required, sendEventWhenOptout: false, privacyDefaultMode: PA.Privacy.Mode.OptOut.Name)
+        track("sent")
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        XCTAssertEqual(StubURLProtocol.requests.first?.body.contains("\"no-consent\""), true)
+
+        /// what the documentation tells to do instead, as privacyExcludeEvents does it
+        let model = Model()
+        model.privacyModel = PrivacyModel(visitorMode: "no-consent", forbiddenEventNames: ["*"], updateData: .EventNames)
+        push(.UpdatePrivacyContext, model)
+        track("dropped")
+        XCTAssertEqual(files(), [])
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+        track("accepted")
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.last?.body.contains("\"accepted\""), true)
+    }
+
     func testOptoutByDefaultKeepsUnsentEvents() {
         start(.Always, sendEventWhenOptout: false, privacyDefaultMode: PA.Privacy.Mode.OptOut.Name)
         setPrivacyMode(PA.Privacy.Mode.OptIn.Name)
