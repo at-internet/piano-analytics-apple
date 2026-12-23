@@ -92,6 +92,8 @@ final class SendStep: Step {
         var claimed = false
         /// Offline data was deleted: never send or store the request again
         var discarded = false
+        /// The last attempt, while it is being sent
+        weak var task: URLSessionTask?
         /// Stored by an earlier call, or held back by a pause: goes after the new events, offlineSendInterval after the previous one
         var backlog: Bool
 
@@ -535,6 +537,7 @@ final class SendStep: Step {
             }
         }
         task.delegate = observer
+        request.task = task
         task.resume()
     }
 
@@ -811,6 +814,8 @@ final class SendStep: Step {
             for queue in self.queues.values {
                 for request in queue.pending where storage.isExpired(request.key, limit: limit) {
                     request.discarded = true
+                    /// it may still be connecting, and would go out much later
+                    request.task?.cancel()
                     /// the file was written back after StorageStep deleted the offline files
                     if !request.claimed, let url = URL(string: request.key) {
                         try? FileManager.default.removeItem(at: url)

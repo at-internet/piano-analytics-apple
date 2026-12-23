@@ -2416,6 +2416,22 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.count, 3)
     }
 
+    func testDeleteOfflineDataStopsARequestThatIsStillConnecting() throws {
+        /// the TLS handshake never completes: without a cancellation, the request would go on until its timeout
+        let server = try LocalServer(.silent)
+        waitUntil { server.port != nil }
+        let step = makeStep(stub: false)
+        let name = StorageStep.shared.makeFileName(date: Date().addingTimeInterval(-60))
+        send(step, makeModel([name], host: "https://127.0.0.1:\(try XCTUnwrap(server.port))"))
+        waitUntil { server.connectionCount == 1 }
+
+        deleteOfflineData(step)
+        waitUntil(timeout: 2) { step.pendingCount == 0 }
+        settle()
+        XCTAssertEqual(server.connectionCount, 1)
+        XCTAssertFalse(fileExists(name))
+    }
+
     func testDeleteOfflineDataDuringRequestDoesNotStoreItAgain() {
         StubURLProtocol.reset([.failure(.cannotConnectToHost)], delay: 0.3)
         let step = makeStep()
