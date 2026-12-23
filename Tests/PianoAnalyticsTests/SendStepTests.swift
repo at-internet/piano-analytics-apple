@@ -440,10 +440,13 @@ class SendStepTests: XCTestCase {
 
     private func waitUntil(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
+        /// checked once each time: a condition that was met may change right after
+        while !condition() {
+            guard Date() < deadline else {
+                return XCTFail("condition not met within \(timeout) s", file: file, line: line)
+            }
             Thread.sleep(forTimeInterval: 0.01)
         }
-        XCTAssertTrue(condition(), "condition not met within \(timeout) s", file: file, line: line)
     }
 
     /// Leaves time for unexpected extra requests
@@ -1997,9 +2000,9 @@ class SendStepTests: XCTestCase {
         send(step, makeModel([name]))
         waitUntil { StubURLProtocol.requests.count == 3 }
         waitUntil { self.failureDates.count == 1 }
+        waitUntil { fileExists(name) }
 
         deleteOfflineData(step)
-        waitUntil { !fileExists(name) }
         waitUntil { step.pendingCount == 0 }
         XCTAssertEqual(StubURLProtocol.requests.count, 3)
         XCTAssertFalse(fileExists(name))

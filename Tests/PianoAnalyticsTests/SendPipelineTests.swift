@@ -149,10 +149,13 @@ class SendPipelineTests: XCTestCase {
 
     private func waitUntil(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
+        /// checked once each time: a condition that was met may change right after
+        while !condition() {
+            guard Date() < deadline else {
+                return XCTFail("condition not met within \(timeout) s", file: file, line: line)
+            }
             Thread.sleep(forTimeInterval: 0.01)
         }
-        XCTAssertTrue(condition(), "condition not met within \(timeout) s", file: file, line: line)
     }
 
     // MARK: Offline storage modes
