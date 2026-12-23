@@ -178,15 +178,25 @@ final class MemoryUserDefaults: UserDefaults {
 
     private let lock = NSLock()
     private var values: [String: Any] = [:]
+    private var readObserver: ((String) -> Void)?
 
     init() {
         super.init(suiteName: nil)!
     }
 
-    override func object(forKey defaultName: String) -> Any? {
+    /// Called with the key after each read, before the value is returned
+    func observeReads(_ observer: ((String) -> Void)?) {
         lock.lock()
         defer { lock.unlock() }
-        return values[defaultName]
+        readObserver = observer
+    }
+
+    override func object(forKey defaultName: String) -> Any? {
+        lock.lock()
+        let (value, observer) = (values[defaultName], readObserver)
+        lock.unlock()
+        observer?(defaultName)
+        return value
     }
 
     override func dictionary(forKey defaultName: String) -> [String: Any]? {

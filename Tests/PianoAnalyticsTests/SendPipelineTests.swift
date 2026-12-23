@@ -395,6 +395,46 @@ class SendPipelineTests: XCTestCase {
         XCTAssertEqual(files(), [])
     }
 
+    func testPianoConsentsInitializedDuringACallDeletesNothing() throws {
+        /// the visitor accepted through PianoConsents, but an earlier opt-out made through the SDK is still stored
+        let consents = MemoryConsentsStorage()
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: consents)
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+        start(.Always, sendEventWhenOptout: false)
+        track("a")
+        let stored = files()
+        XCTAssertEqual(stored.count, 1)
+        userDefaults.set(PA.Privacy.Mode.OptOut.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+        userDefaults.set(Data(), forKey: "io.piano.consents.consents")
+
+        /// the app initializes PianoConsents right after the call read the stored mode for the nth time
+        for call in ["event", "sendOfflineData"] {
+            var reads = 0
+            for n in 1...5 {
+                PianoConsents.initialize(configuration: .init(), storage: MemoryConsentsStorage())
+                reads = 0
+                userDefaults.observeReads { key in
+                    guard key == PrivacyKeys.PrivacyMode.rawValue else {
+                        return
+                    }
+                    reads += 1
+                    if reads == n {
+                        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: consents)
+                    }
+                }
+                if call == "event" {
+                    track("b")
+                } else {
+                    push(.SendOfflineData)
+                }
+                userDefaults.observeReads(nil)
+                XCTAssertGreaterThan(reads, 0, call)
+                XCTAssertEqual(files(), stored, "\(call), initialized after read \(n)")
+            }
+        }
+        XCTAssertEqual(sendStep.pendingCount, 0)
+    }
+
     func testStoredEventsAreNotSentAfterAnOptoutOfAnEarlierVersion() {
         start(.Always, sendEventWhenOptout: false)
         track("a")

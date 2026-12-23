@@ -228,15 +228,21 @@ final class PrivacyStep: Step {
         return getConsentsMode() ?? userDefaults.string(forKey: PrivacyKeys.PrivacyMode.rawValue)
     }
 
-    private final func isSendingForbidden() -> Bool {
-        return getVisitorMode() == PA.Privacy.Mode.OptOut.Name
+    private final func isSendingForbidden(_ visitorMode: String) -> Bool {
+        return visitorMode == PA.Privacy.Mode.OptOut.Name
             && !configurationStep.getConfigurationValue(key: ConfigurationKey.SendEventWhenOptout).toBool()
     }
 
     /// The visitor opted out and events must not be sent any more, so the unsent ones are deleted.
     /// Opting out by default does not count: the visitor may have accepted that they were recorded
     private final func mustDeleteUnsentEvents() -> Bool {
-        return isSendingForbidden() && getChosenVisitorMode() == PA.Privacy.Mode.OptOut.Name
+        return isSendingForbidden(getVisitorMode()) && getChosenVisitorMode() == PA.Privacy.Mode.OptOut.Name
+    }
+
+    /// As above, for an opt-out that may have been made long ago. The app may initialize PianoConsents at any time:
+    /// a mode read before that and a check made after it would delete the events of a visitor who accepted, so the check comes first
+    private final func mustDeleteUnsentEventsAfterEarlierOptout() -> Bool {
+        return !mayVisitorModeBeOutdated() && mustDeleteUnsentEvents()
     }
 
     /// The visitor made a choice through PianoConsents, which the app has not initialized yet since its launch
@@ -523,8 +529,8 @@ final class PrivacyStep: Step {
     }
 
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
-        guard !isSendingForbidden() else {
-            m.deletesOfflineData = mustDeleteUnsentEvents() && !mayVisitorModeBeOutdated()
+        guard !isSendingForbidden(getVisitorMode()) else {
+            m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
             return false
         }
         return true
@@ -563,9 +569,9 @@ final class PrivacyStep: Step {
         
         let events = m.events.map {$0.toEventMap(context: contextProperties)}
 
-        guard !isSendingForbidden() else {
+        guard !isSendingForbidden(privacyVisitorMode) else {
             /// the visitor may have opted out through PianoConsents, which does not tell the SDK
-            m.deletesOfflineData = mustDeleteUnsentEvents() && !mayVisitorModeBeOutdated()
+            m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
             return false
         }
 
