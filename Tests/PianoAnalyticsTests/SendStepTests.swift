@@ -226,6 +226,10 @@ final class LocalServer {
         /// Answers the first request of a connection and closes it without an answer on the next one,
         /// as a connection that died while it was idle
         case answerOnce
+        /// Starts an answer with this status, whose body never ends
+        case breakOff(Int)
+        /// Sends every request to another address with this status
+        case redirect(Int, to: String)
     }
 
     private let listener: NWListener
@@ -258,7 +262,13 @@ final class LocalServer {
         case .silent:
             return
         case .answerOnce:
-            answer(connection, received: "")
+            answer(connection, received: "", with: "200 OK\r\nContent-Length: 0\r\n\r\n")
+            return
+        case .breakOff(let status):
+            answer(connection, received: "", with: "\(status) Status\r\nContent-Length: 9\r\n\r\nbody")
+            return
+        case .redirect(let status, let address):
+            answer(connection, received: "", with: "\(status) Status\r\nLocation: \(address)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             return
         case .closeAfterReading:
             break
@@ -272,20 +282,20 @@ final class LocalServer {
     }
 
     /// The headers and the body of a request may arrive separately
-    private func answer(_ connection: NWConnection, received text: String) {
+    private func answer(_ connection: NWConnection, received text: String, with reply: String) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
             guard let data = data else {
                 return
             }
             let text = text + String(decoding: data, as: UTF8.self)
             guard text.hasSuffix("{\"events\":[]}") else {
-                self.answer(connection, received: text)
+                self.answer(connection, received: text, with: reply)
                 return
             }
             self.didReceive()
             /// after an answer that comes at once, URLSession sometimes closes the connection instead of using it again
             Thread.sleep(forTimeInterval: 0.02)
-            connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in
+            connection.send(content: Data("HTTP/1.1 \(reply)".utf8), completion: .contentProcessed { _ in
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
                     if data == nil {
                         self.lock.lock()
@@ -1427,6 +1437,82 @@ class SendStepTests: XCTestCase {
         settle()
         XCTAssertEqual(server.connectionCount, 1)
         XCTAssertEqual(server.requests, 1)
+    }
+
+    /// URLSession gives an error and no response when the body of an answer never ends
+    private func makeImpatientStep() -> SendStep {
+        var policy = self.policy
+        /// longer than waitUntil waits
+        policy.minPause = 30
+        return makeStep(policy: policy, stub: false) { ec in
+            ec.configureURLSession = {
+                $0.connectionProxyDictionary = [:]
+                $0.timeoutIntervalForRequest = 0.3
+            }
+        }
+    }
+
+    func testAnswerWhoseBodyNeverEndsIsNoLoss() throws {
+        for status in [200, 404] {
+            let server = try LocalServer(.breakOff(status))
+            waitUntil { server.port != nil }
+            let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+            let step = makeImpatientStep()
+            var sessions: [URLSession] = []
+            /// the host would pause after the second lost event
+            for (index, name) in ["a", "b", "c"].enumerated() {
+                send(step, makeModel([name], host: "http://\(host)"))
+                waitUntil { server.requests == index + 1 }
+                waitUntil { step.pendingCount == 0 }
+                sessions.append(try XCTUnwrap(step.currentSession(of: host)))
+            }
+            /// but the connection may be dead
+            XCTAssertEqual(Set(sessions.map { ObjectIdentifier($0) }).count, 3, "\(status)")
+        }
+    }
+
+    func testServerErrorWhoseBodyNeverEndsIsRetried() throws {
+        let server = try LocalServer(.breakOff(503))
+        waitUntil { server.port != nil }
+        let step = makeImpatientStep()
+        let name = fileName(daysAgo: 0.1)
+        send(step, makeModel([name], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+        waitUntil { server.requests == 3 }
+        waitUntil { fileExists(name) }
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testRedirectToADeadAddress() throws {
+        /// URLSession follows a 302 and a 303 with a GET: the server may have processed the request
+        for (status, requests) in [(307, 3), (308, 3), (302, 1), (303, 1)] {
+            /// nothing listens there
+            let server = try LocalServer(.redirect(status, to: "http://127.0.0.1:1/"))
+            waitUntil { server.port != nil }
+            let step = makeStep(stub: false)
+            let name = fileName(daysAgo: 0.1)
+            send(step, makeModel([name], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+            waitUntil { server.requests == requests }
+            settle()
+            XCTAssertEqual(server.requests, requests, "\(status)")
+            XCTAssertEqual(fileExists(name), requests > 1, "\(status)")
+            deleteOfflineData(step)
+            waitUntil { step.pendingCount == 0 }
+        }
+    }
+
+    func testEndlessRedirectIsNoDelivery() throws {
+        let server = try LocalServer(.redirect(307, to: "/again"))
+        waitUntil { server.port != nil }
+        let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+        let step = makeStep(stub: false)
+        let name = fileName(daysAgo: 0.1)
+        send(step, makeModel([name], host: "http://\(host)"))
+        /// the host fails once the event used up its attempts
+        waitUntil(timeout: 10) { failureDates[host] != nil }
+        waitUntil { fileExists(name) }
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testServerErrorIsRetried() {

@@ -155,7 +155,7 @@ final class SendStep: Step {
         }
     }
 
-    /// Tells whether a request started going out, from the metrics URLSession delivers before the completion handler
+    /// Tells what happened to a request, from the metrics URLSession delivers before the completion handler
     private final class MetricsObserver: NSObject, URLSessionTaskDelegate {
         private let lock = NSLock()
         private var metrics: URLSessionTaskMetrics?
@@ -173,12 +173,29 @@ final class SendStep: Step {
             sessionDelegate?.urlSession?(session, task: task, didFinishCollecting: metrics)
         }
 
-        /// nil when the metrics do not tell, e.g. for a request loaded by a custom URLProtocol
-        var requestStarted: Bool? {
+        /// The request itself, and one more for each redirect
+        private var loads: [URLSessionTaskTransactionMetrics] {
             lock.lock()
             defer { lock.unlock() }
-            let loads = metrics?.transactionMetrics.filter { $0.resourceFetchType == .networkLoad } ?? []
-            return loads.isEmpty ? nil : loads.contains { $0.requestStartDate != nil }
+            return metrics?.transactionMetrics.filter { $0.resourceFetchType == .networkLoad } ?? []
+        }
+
+        /// nil when the metrics do not tell, e.g. for a request loaded by a custom URLProtocol.
+        /// A server that answers with a 307 or a 308 did not process the request: it asks to send it to another address
+        var requestStarted: Bool? {
+            let loads = self.loads
+            return loads.isEmpty ? nil : loads.contains {
+                $0.requestStartDate != nil && ![307, 308].contains(($0.response as? HTTPURLResponse)?.statusCode)
+            }
+        }
+
+        /// The answer of the server. The completion handler does not get it when the body breaks off or never ends.
+        /// A redirect is not an answer: its target gave none
+        var response: HTTPURLResponse? {
+            guard let response = loads.last?.response as? HTTPURLResponse, [2, 4, 5].contains(response.statusCode / 100) else {
+                return nil
+            }
+            return response
         }
     }
 
@@ -563,14 +580,15 @@ final class SendStep: Step {
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
-                /// also after a request that was cancelled: it may have hung on a dead connection
+                /// also after a request that was cancelled, or whose answer broke off: its connection may be dead
                 let statusCode = (response as? HTTPURLResponse)?.statusCode
                 queue.needsNewSession = statusCode == nil || statusCode == 421
                 let requestStarted = observer.requestStarted
                 if requestStarted != nil {
                     queue.usesConnections = true
                 }
-                if statusCode != nil {
+                let response = response ?? observer.response
+                if response != nil {
                     queue.lostRequests = 0
                 }
                 let outcome = SendStep.outcome(response: response, error: error, requestStarted: requestStarted,
