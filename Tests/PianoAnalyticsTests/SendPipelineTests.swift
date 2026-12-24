@@ -428,6 +428,46 @@ class SendPipelineTests: XCTestCase {
         }
     }
 
+    /// PianoConsents does not tell the SDK, and the app may make no further call
+    func testEventsThatWaitAreNotSentAfterAnOptoutThroughPianoConsents() throws {
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        for (mode, option, lastCall, sent) in [
+            (PianoConsentMode.OPT_OUT, false, ProcessingType.SendEvents, 0), (.OPT_OUT, false, .SendOfflineData, 0),
+            (.OPT_OUT, true, .SendEvents, 2), (.ESSENTIAL, false, .SendEvents, 2)
+        ] {
+            let message = "\(mode) \(option) \(lastCall)"
+            try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+            StubURLProtocol.reset([.status(503, [:]), .status(503, [:]), .status(503, [:]), .status(200, [:])])
+            start(.Required, sendEventWhenOptout: option, minPause: 0.5)
+            track("a")
+            track("b")
+            waitUntil { StubURLProtocol.requests.count == 3 }
+            waitUntil { files().count == 2 }
+            if lastCall == .SendOfflineData {
+                push(.SendOfflineData)
+            }
+
+            try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: mode, products: .PA)
+            waitUntil { sendStep.pendingCount == 0 }
+            XCTAssertEqual(StubURLProtocol.requests.count, 3 + sent, message)
+            XCTAssertEqual(files(), [], message)
+        }
+    }
+
+    /// The mode without storage comes before PianoConsents, for the events that wait too
+    func testOptoutThroughPianoConsentsDoesNotStopTheNoStorageMode() throws {
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_OUT, products: .PA)
+        for mode in [PA.Privacy.Mode.NoStorage.Name, PA.Privacy.Mode.NoConsent.Name] {
+            StubURLProtocol.reset([.status(200, [:])])
+            start(.Required, sendEventWhenOptout: false)
+            setPrivacyMode(mode)
+            track("a")
+            waitUntil { sendStep.pendingCount == 0 }
+            XCTAssertEqual(StubURLProtocol.requests.count, 1, mode)
+        }
+    }
+
     func testOutdatedOptoutDeletesNothingBeforePianoConsentsIsInitialized() throws {
         /// the visitor opted out through the SDK, then accepted through PianoConsents, with its own storage
         start(.Always, sendEventWhenOptout: false)

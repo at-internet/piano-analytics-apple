@@ -225,12 +225,17 @@ final class PrivacyStep: Step {
     /// nil when no choice was made, or when it can't be read yet, e.g. before the first unlock.
     /// Before the app initializes PianoConsents, it may be an outdated choice made without it
     private final func getChosenVisitorMode() -> String? {
-        return getConsentsMode() ?? userDefaults.string(forKey: PrivacyKeys.PrivacyMode.rawValue)
+        return PrivacyStep.consentsMode() ?? userDefaults.string(forKey: PrivacyKeys.PrivacyMode.rawValue)
     }
 
     private final func isSendingForbidden(_ visitorMode: String) -> Bool {
         return visitorMode == PA.Privacy.Mode.OptOut.Name
             && !configurationStep.getConfigurationValue(key: ConfigurationKey.SendEventWhenOptout).toBool()
+    }
+
+    /// The mode comes from PianoConsents, if the app uses it, and events must not be sent after an opt-out
+    private final func mustStopAfterOptout() -> Bool {
+        return !inNoConsentMode && !inNoStorageMode && isSendingForbidden(PA.Privacy.Mode.OptOut.Name)
     }
 
     /// The visitor opted out and events must not be sent any more, so the unsent ones are deleted.
@@ -250,7 +255,8 @@ final class PrivacyStep: Step {
         return !PianoConsents.shared.configuration.requireConsents && userDefaults.object(forKey: PrivacyStep.StoredConsentsKey) != nil
     }
 
-    private final func getConsentsMode() -> String? {
+    /// The choice made through PianoConsents, nil when the app does not use it or has not initialized it yet. May be called on any thread
+    static func consentsMode() -> String? {
         if PianoConsents.shared.configuration.requireConsents,
            let purpose = PianoConsents.shared.purposesByProduct.first(where: { $0.key == .PA })?.value,
            let consent = PianoConsents.shared.consents.first(where: { $0.key == purpose })?.value {
@@ -533,6 +539,7 @@ final class PrivacyStep: Step {
             m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
             return false
         }
+        m.stopsAfterOptout = mustStopAfterOptout()
         return true
     }
 
@@ -604,6 +611,7 @@ final class PrivacyStep: Step {
 
         m.contextProperties = contextProperties
         m.events = resultEvents
+        m.stopsAfterOptout = mustStopAfterOptout()
         return true
     }
 }

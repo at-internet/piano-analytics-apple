@@ -231,6 +231,8 @@ final class SendStep: Step {
     private final var offlineID = 0
     /// Minimum time between two requests of the backlog, from offlineSendInterval
     private final var interval: TimeInterval = 0
+    /// No request may go out once the visitor opted out through PianoConsents
+    private final var stopsAfterOptout = false
     /// Started by the first request. Updated on sendStepWorkingQueue; without a usable network until the first update
     private final var pathMonitor: NWPathMonitor?
 
@@ -408,7 +410,7 @@ final class SendStep: Step {
     }
 
     /// - Parameter new: keys of the requests stored by this call
-    private final func enqueue(_ stored: [String: BuiltModel], new: Set<String>, conf: Configuration) {
+    private final func enqueue(_ stored: [String: BuiltModel], new: Set<String>, conf: Configuration, stopsAfterOptout: Bool) {
         let userAgent = conf.get(ConfigurationKey.CustomUserAgent)
         let interval = Double(conf.get(ConfigurationKey.OfflineSendInterval).toInt()) / 1000
         let encryptionMode = EncryptionMode(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
@@ -419,6 +421,7 @@ final class SendStep: Step {
 
         sendStepWorkingQueue.async {
             self.interval = max(interval, 0)
+            self.stopsAfterOptout = stopsAfterOptout
             /// a flush comes from a new event or from the app: the network may be back
             self.endOfflinePause()
             for (key, created) in self.storage.chronologicalOrder(Array(added.keys)) {
@@ -533,8 +536,10 @@ final class SendStep: Step {
             return
         }
         /// both calls run code of the app, which may take long: the file must still be there if the app is killed meanwhile
-        guard var urlRequest = makeURLRequest(request) else {
-            /// it can never be sent
+        guard var urlRequest = makeURLRequest(request),
+              /// PianoConsents does not tell the SDK about an opt-out, and the request may have waited for long
+              !(stopsAfterOptout && PrivacyStep.consentsMode() == PA.Privacy.Mode.OptOut.Name) else {
+            /// it can never be sent, or must not be any more
             _ = request.claimed || claim(request.key)
             complete(request, in: queue)
             return
@@ -842,7 +847,7 @@ final class SendStep: Step {
     // MARK: Step Implementation
 
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
-        enqueue(m.storage, new: m.newStorageKeys, conf: m.configuration)
+        enqueue(m.storage, new: m.newStorageKeys, conf: m.configuration, stopsAfterOptout: m.stopsAfterOptout)
         return true
     }
 

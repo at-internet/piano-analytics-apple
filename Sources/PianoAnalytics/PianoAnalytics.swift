@@ -176,7 +176,7 @@ public final class PianoAnalytics {
     /// Update privacy mode
     ///
     /// When the visitor opts out and `sendEventWhenOptout` is off, the events that are not sent yet are deleted.
-    /// After an opt-out through PianoConsents, they are deleted on the next event or `sendOfflineData` call.
+    /// After an opt-out through PianoConsents, they are deleted on the next event or `sendOfflineData` call, and not sent until then.
     /// PianoConsents must be initialized before these calls: until then, the SDK does not know the choice of the visitor.
     ///
     /// Any call counts as a choice of the visitor. To send nothing until the visitor makes one, do not call it with `optout`,

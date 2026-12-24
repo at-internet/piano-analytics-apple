@@ -53,6 +53,8 @@ public final class Model {
     final var newStorageKeys = Set<String>()
     /// The visitor opted out and events must not be sent any more: those recorded before are deleted
     final var deletesOfflineData = false
+    /// An opt-out made later through PianoConsents forbids to send the events that are still waiting then
+    final var stopsAfterOptout = false
 
     init() {
 
