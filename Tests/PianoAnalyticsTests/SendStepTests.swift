@@ -538,7 +538,31 @@ class SendStepTests: XCTestCase {
             for started in [false, nil] {
                 XCTAssertEqual(SendStep.outcome(response: nil, error: error, requestStarted: started, hasNetwork: true), .offline, "\(reason)")
             }
+            let timeout = URLError(.timedOut, userInfo: [NSURLErrorNetworkUnavailableReasonKey: reason.rawValue])
+            XCTAssertEqual(SendStep.outcome(response: nil, error: timeout, requestStarted: false, hasNetwork: true, waitsForConnectivity: true), .offline, "\(reason)")
+            XCTAssertEqual(SendStep.outcome(response: nil, error: timeout, requestStarted: true, hasNetwork: true, waitsForConnectivity: true), .lost, "\(reason)")
         }
+    }
+
+    func testANetworkTheSessionMustNotUseDoesNotCount() {
+        func allows(_ configuration: URLSessionConfiguration) -> [Bool] {
+            return [
+                SendStep.allowsNetwork(configuration, cellular: false, expensive: false, constrained: false),
+                SendStep.allowsNetwork(configuration, cellular: true, expensive: false, constrained: false),
+                SendStep.allowsNetwork(configuration, cellular: false, expensive: true, constrained: false),
+                SendStep.allowsNetwork(configuration, cellular: false, expensive: false, constrained: true)
+            ]
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        XCTAssertEqual(allows(configuration), [true, true, true, true])
+        configuration.allowsCellularAccess = false
+        XCTAssertEqual(allows(configuration), [true, false, true, true])
+        configuration.allowsExpensiveNetworkAccess = false
+        configuration.allowsCellularAccess = true
+        XCTAssertEqual(allows(configuration), [true, true, false, true])
+        configuration.allowsExpensiveNetworkAccess = true
+        configuration.allowsConstrainedNetworkAccess = false
+        XCTAssertEqual(allows(configuration), [true, true, true, false])
     }
 
     func testDefaultTimings() {

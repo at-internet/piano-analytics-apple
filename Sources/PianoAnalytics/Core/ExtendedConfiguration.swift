@@ -41,6 +41,8 @@ extension PA {
         ///   With several collect domains on one address, a server may also refuse the events to one of them.
         ///
         /// An app may invalidate a session it returned, but must not return it any more: creating a request on it raises an exception.
+        /// With `waitsForConnectivity`, set a short `timeoutIntervalForResource`: it is the only limit of the wait, 7 days by default,
+        /// and the other events to the host wait meanwhile.
         /// When set, `configureURLSession` is not used. Prefer `configureURLSession` when a session configuration is enough.
         /// The timeouts of the session apply: see `configureURLSession`.
         public var urlSession: (() -> URLSession)? = nil

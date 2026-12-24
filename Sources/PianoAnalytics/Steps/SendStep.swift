@@ -195,7 +195,7 @@ final class SendStep: Step {
     private final let networkCheck: (() -> Bool)?
     private final let sendStepWorkingQueue = DispatchQueue(label: "PianoSendStepWorkingQueue")
 
-    /// - Parameter networkCheck: tells whether the app has a usable network, by default asks the system
+    /// - Parameter networkCheck: tells whether the app has a network its session may use, by default asks the system
     init(ec: PA.ExtendedConfiguration, policy: Policy = Policy(), userDefaults: UserDefaults = .standard, storage: StorageStep = .shared,
          networkCheck: (() -> Bool)? = nil) {
         extendedConfiguration = ec
@@ -260,7 +260,7 @@ final class SendStep: Step {
 
     // MARK: Package methods
 
-    /// - Parameter hasNetwork: the app has a usable network
+    /// - Parameter hasNetwork: the app has a network, and its session may use it
     /// - Parameter waitsForConnectivity: the session waits for a network instead of failing without one
     static func outcome(response: URLResponse?, error: Error?, requestStarted: Bool?, hasNetwork: Bool = false,
                         waitsForConnectivity: Bool = false) -> Outcome {
@@ -288,16 +288,26 @@ final class SendStep: Step {
             /// timeout, lost connection... after the request started going out: the server may have processed it
             return .lost
         }
+        if error?.networkUnavailableReason != nil {
+            /// the app has a network that its session must not use, e.g. a cellular one: no host can be reached
+            return .offline
+        }
         if let code = code, OfflineErrors.contains(code) {
-            /// iOS also gives this error for a host it blocks as a tracker, while other hosts can be reached.
-            /// With a reason, the app has a network that its session must not use, e.g. a cellular one: no host can be reached
-            let hostBlocked = code == .notConnectedToInternet && hasNetwork && error?.networkUnavailableReason == nil
+            /// iOS also gives this error for a host it blocks as a tracker, while other hosts can be reached
+            let hostBlocked = code == .notConnectedToInternet && hasNetwork
             return hostBlocked ? .notDelivered(retryAfter: nil) : .offline
         }
         if code == .timedOut && waitsForConnectivity && !hasNetwork {
             return .offline
         }
         return .notDelivered(retryAfter: nil)
+    }
+
+    /// The system reports a network even when the session must not use it
+    static func allowsNetwork(_ configuration: URLSessionConfiguration, cellular: Bool, expensive: Bool, constrained: Bool) -> Bool {
+        return (configuration.allowsCellularAccess || !cellular)
+            && (configuration.allowsExpensiveNetworkAccess || !expensive)
+            && (configuration.allowsConstrainedNetworkAccess || !constrained)
     }
 
     /// Number of requests waiting or being sent, for tests
@@ -521,8 +531,9 @@ final class SendStep: Step {
             return
         }
         let session = self.session(for: queue)
+        let configuration = session.configuration
         /// an explicit request timeout overrides the session one, so take it from the session
-        urlRequest.timeoutInterval = session.configuration.timeoutIntervalForRequest
+        urlRequest.timeoutInterval = configuration.timeoutIntervalForRequest
         if !request.claimed {
             /// the file is already gone when another flush sent it or offline data was deleted
             guard claim(request.key) else {
@@ -535,7 +546,6 @@ final class SendStep: Step {
         startPathMonitor()
         queue.lastRequestDate = Date()
         request.attempt += 1
-        let waitsForConnectivity = session.configuration.waitsForConnectivity
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
@@ -546,7 +556,8 @@ final class SendStep: Step {
                 /// also after a request that was cancelled: it may have hung on a dead connection
                 queue.needsNewSession = statusCode == nil || statusCode == 421
                 let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted,
-                                               hasNetwork: self.hasNetwork(), waitsForConnectivity: waitsForConnectivity)
+                                               hasNetwork: self.hasNetwork(for: configuration),
+                                               waitsForConnectivity: configuration.waitsForConnectivity)
                 self.handle(outcome, of: request, in: queue)
             }
         }
@@ -564,8 +575,15 @@ final class SendStep: Step {
         pathMonitor = monitor
     }
 
-    private final func hasNetwork() -> Bool {
-        return networkCheck?() ?? (pathMonitor?.currentPath.status == .satisfied)
+    private final func hasNetwork(for configuration: URLSessionConfiguration) -> Bool {
+        if let networkCheck = networkCheck {
+            return networkCheck()
+        }
+        guard let path = pathMonitor?.currentPath, path.status == .satisfied else {
+            return false
+        }
+        let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
+        return SendStep.allowsNetwork(configuration, cellular: cellular, expensive: path.isExpensive, constrained: path.isConstrained)
     }
 
     private final func claim(_ key: String) -> Bool {
