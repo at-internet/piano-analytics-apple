@@ -116,7 +116,7 @@ final class SendStep: Step {
         /// Not shared with other hosts: over HTTP/2, URLSession uses one connection for hosts with the same address and certificate,
         /// and some servers refuse the requests to the other host with a 421
         var session: URLSession?
-        /// A request was lost, or refused with a 421: over HTTP/2, the next ones would use the same connection
+        /// The last request got no answer, or a 421: over HTTP/2, the next ones would use the same connection
         var needsNewSession = false
         var pending: [Request] = []
         /// A request is being sent, or waits for its next attempt
@@ -354,7 +354,6 @@ final class SendStep: Step {
             session = URLSession(configuration: sessionConfiguration)
         }
         queue.session = session
-        queue.needsNewSession = false
         /// an app may return the same session every time, or for several hosts: it must stay valid as long as it is used
         if let oldSession = oldSession, !queues.values.contains(where: { $0.session === oldSession }) {
             oldSession.finishTasksAndInvalidate()
@@ -540,10 +539,12 @@ final class SendStep: Step {
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
-                if let response = response as? HTTPURLResponse {
+                let statusCode = (response as? HTTPURLResponse)?.statusCode
+                if statusCode != nil {
                     queue.lostRequests = 0
-                    queue.needsNewSession = response.statusCode == 421
                 }
+                /// also after a request that was cancelled: it may have hung on a dead connection
+                queue.needsNewSession = statusCode == nil || statusCode == 421
                 let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted,
                                                hasNetwork: self.hasNetwork(), waitsForConnectivity: waitsForConnectivity)
                 self.handle(outcome, of: request, in: queue)
@@ -598,7 +599,6 @@ final class SendStep: Step {
             complete(request, in: queue)
         case .lost:
             queue.lostRequests += 1
-            queue.needsNewSession = true
             remove(request, from: queue)
             /// one connection may die at any time, but when a new one loses a request too,
             /// going on would lose the requests that wait one after the other

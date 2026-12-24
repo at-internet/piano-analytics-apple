@@ -1210,6 +1210,23 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "b2"])
     }
 
+    func testSessionIsRenewedAfterACancelledRequest() {
+        /// the request may have hung on a dead connection, which the next one would use too over HTTP/2
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.5)
+        let step = makeStep()
+        send(step, makeModel([fileName(daysAgo: 0.1)]))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        let session = step.currentSession(of: collectHost)
+        XCTAssertNotNil(session)
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+
+        send(step, makeModel(["b"]))
+        waitUntil { StubURLProtocol.requests.count == 2 }
+        XCTAssertFalse(step.currentSession(of: collectHost) === session)
+        waitUntil { step.pendingCount == 0 }
+    }
+
     func testSessionIsRenewedAfterALostRequest() {
         /// over HTTP/2 the requests that follow would go out on the connection that lost the first one
         StubURLProtocol.reset([.failure(.timedOut), .status(200, [:])])
