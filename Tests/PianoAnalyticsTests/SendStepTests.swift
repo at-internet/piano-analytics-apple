@@ -558,16 +558,21 @@ class SendStepTests: XCTestCase {
     func testANetworkTheSessionMustNotUseDoesNotCount() {
         func allows(_ configuration: URLSessionConfiguration) -> [Bool] {
             return [
-                SendStep.allowsNetwork(configuration, cellular: false, expensive: false, constrained: false),
-                SendStep.allowsNetwork(configuration, cellular: true, expensive: false, constrained: false),
-                SendStep.allowsNetwork(configuration, cellular: false, expensive: true, constrained: false),
-                SendStep.allowsNetwork(configuration, cellular: false, expensive: false, constrained: true)
+                SendStep.allowsNetwork(configuration, uses: { $0 == .wifi }, expensive: false, constrained: false),
+                SendStep.allowsNetwork(configuration, uses: { $0 == .cellular }, expensive: false, constrained: false),
+                SendStep.allowsNetwork(configuration, uses: { $0 == .wifi }, expensive: true, constrained: false),
+                SendStep.allowsNetwork(configuration, uses: { $0 == .wifi }, expensive: false, constrained: true)
             ]
         }
         let configuration = URLSessionConfiguration.ephemeral
         XCTAssertEqual(allows(configuration), [true, true, true, true])
         configuration.allowsCellularAccess = false
         XCTAssertEqual(allows(configuration), [true, false, true, true])
+        /// a network of two kinds, or of one the system does not name, e.g. a VPN
+        for other in [NWInterface.InterfaceType.wifi, .wiredEthernet] {
+            XCTAssertTrue(SendStep.allowsNetwork(configuration, uses: { [.cellular, other].contains($0) }, expensive: false, constrained: false))
+        }
+        XCTAssertTrue(SendStep.allowsNetwork(configuration, uses: { $0 == .other }, expensive: false, constrained: false))
         configuration.allowsExpensiveNetworkAccess = false
         configuration.allowsCellularAccess = true
         XCTAssertEqual(allows(configuration), [true, true, false, true])
@@ -2821,6 +2826,30 @@ class StorageStepTests: XCTestCase {
         XCTAssertTrue(storage.isExpired(directory + storage.makeFileName(date: now.addingTimeInterval(3600)), limit: all))
         XCTAssertTrue(storage.isExpired(directory + legacyName(now.addingTimeInterval(8 * 3600)), limit: all))
         XCTAssertFalse(storage.isExpired(directory + "other-file", limit: all))
+    }
+
+    /// A flush may read a file while SendStep writes it back. It would take half a file for a damaged one and delete it
+    func testFileIsNeverSeenHalfWritten() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = StorageStep(directory: directory)
+        let file = directory.appendingPathComponent(storage.makeFileName())
+        let model = BuiltModel(uri: "https://collect.test/event", body: String(repeating: "e", count: 2_000_000), chunks: nil, mustBeSaved: false)
+
+        let writes = DispatchGroup()
+        DispatchQueue.global().async(group: writes) {
+            for _ in 0..<100 {
+                try? FileManager.default.removeItem(at: file)
+                _ = storage.restoreData(model, key: file.absoluteString, encryptionMode: .None)
+            }
+        }
+        var seen = Set<Int>()
+        while writes.wait(timeout: .now()) == .timedOut {
+            if let data = try? Data(contentsOf: file) {
+                seen.insert(data.count)
+            }
+        }
+        XCTAssertEqual(seen, [try Data(contentsOf: file).count])
     }
 
     func testWrittenFileIsNeverSeenUnderATemporaryName() throws {

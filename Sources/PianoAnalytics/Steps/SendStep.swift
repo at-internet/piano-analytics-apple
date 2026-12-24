@@ -327,8 +327,10 @@ final class SendStep: Step {
     }
 
     /// The system reports a network even when the session must not use it
-    static func allowsNetwork(_ configuration: URLSessionConfiguration, cellular: Bool, expensive: Bool, constrained: Bool) -> Bool {
-        return (configuration.allowsCellularAccess || !cellular)
+    /// - Parameter uses: the network uses this type of interface
+    static func allowsNetwork(_ configuration: URLSessionConfiguration, uses: (NWInterface.InterfaceType) -> Bool, expensive: Bool,
+                              constrained: Bool) -> Bool {
+        return (configuration.allowsCellularAccess || !uses(.cellular) || uses(.wifi) || uses(.wiredEthernet))
             && (configuration.allowsExpensiveNetworkAccess || !expensive)
             && (configuration.allowsConstrainedNetworkAccess || !constrained)
     }
@@ -611,6 +613,8 @@ final class SendStep: Step {
         pathMonitor = monitor
     }
 
+    /// Always false on an Apple Watch, but not on its simulator: NWPathMonitor reports no network to most apps there (see TN3135 of Apple).
+    /// So a host that blocks or never answers a session with waitsForConnectivity looks like an offline device: the events are kept
     private final func hasNetwork(for configuration: URLSessionConfiguration) -> Bool {
         if let networkCheck = networkCheck {
             return networkCheck()
@@ -618,8 +622,7 @@ final class SendStep: Step {
         guard let path = pathMonitor?.currentPath, path.status == .satisfied else {
             return false
         }
-        let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
-        return SendStep.allowsNetwork(configuration, cellular: cellular, expensive: path.isExpensive, constrained: path.isConstrained)
+        return SendStep.allowsNetwork(configuration, uses: path.usesInterfaceType, expensive: path.isExpensive, constrained: path.isConstrained)
     }
 
     private final func claim(_ key: String) -> Bool {

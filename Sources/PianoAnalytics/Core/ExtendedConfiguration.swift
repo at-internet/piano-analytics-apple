@@ -45,7 +45,8 @@ extension PA {
         /// with the same configuration, unless a `URLProtocol` the app registered loads the requests.
         /// An app may invalidate a session it returned, but must not return it any more: creating a request on it raises an exception.
         /// With `waitsForConnectivity`, set a short `timeoutIntervalForResource`: it is the only limit of the wait, 7 days by default,
-        /// and the other events to the host wait meanwhile.
+        /// and the other events to the host wait meanwhile. On an Apple Watch, the SDK then can't tell a host that does not answer
+        /// from a device without network: it keeps the events whatever `undeliveredEventLifetime`, and the other hosts wait too.
         /// When set, `configureURLSession` is not used. Prefer `configureURLSession` when a session configuration is enough.
         /// The timeouts of the session apply: see `configureURLSession`.
         public var urlSession: (() -> URLSession)? = nil
