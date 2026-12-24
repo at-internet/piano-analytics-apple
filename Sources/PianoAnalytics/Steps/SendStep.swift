@@ -336,17 +336,23 @@ final class SendStep: Step {
         return formatter.date(from: value).map { max($0.timeIntervalSinceNow, 0) }
     }
 
-    /// The session of the next request, a new one when the open connection may be dead: a request sent over it would fail
+    /// The session of the next request. An app that provides sessions is asked each time: it may have invalidated the last one,
+    /// which nothing tells, and creating a request on an invalidated session raises an exception.
+    /// The SDK uses its own session again, except when the open connection may be dead: a request sent over it would fail
     /// as if it had gone out, so it could not be sent again.
     /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones
     private final func session(for queue: HostQueue) -> URLSession {
         let oldSession = queue.session
-        /// a negative time means that the clock was set back: the idle time is unknown
-        if let session = oldSession, let lastDate = queue.lastRequestDate, !queue.needsNewSession,
-           (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastDate)) {
-            return session
+        let session: URLSession
+        if let appSession = extendedConfiguration.urlSession?() {
+            session = appSession
+        } else if let oldSession = oldSession, let lastDate = queue.lastRequestDate, !queue.needsNewSession,
+                  (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastDate)) {
+            /// a negative time means that the clock was set back: the idle time is unknown
+            session = oldSession
+        } else {
+            session = URLSession(configuration: sessionConfiguration)
         }
-        let session = extendedConfiguration.urlSession?() ?? URLSession(configuration: sessionConfiguration)
         queue.session = session
         queue.needsNewSession = false
         /// an app may return the same session every time, or for several hosts: it must stay valid as long as it is used

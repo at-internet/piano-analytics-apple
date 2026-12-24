@@ -377,6 +377,12 @@ class SendStepTests: XCTestCase {
         return SendStep(ec: ec, policy: policy ?? self.policy, userDefaults: userDefaults, storage: storage, networkCheck: { hasNetwork })
     }
 
+    private func makeAppSession(delegate: URLSessionDelegate? = nil) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
     /// Creates one stored file per name, as StorageStep would
     private func makeModel(_ names: [String], intervalMs: Int = 0, host: String = "https://collect.test", memoryOnly: Bool = false) -> Model {
         let m = Model()
@@ -899,30 +905,12 @@ class SendStepTests: XCTestCase {
     }
 
     func testSessionAnAppAlwaysReturnsIsNotInvalidated() {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [StubURLProtocol.self]
-        let appSession = URLSession(configuration: config)
-        let lock = NSLock()
-        var created = 0
-        var policy = self.policy
-        policy.maxIdleTime = 0.05
-        let step = makeStep(policy: policy) { ec in
-            ec.urlSession = {
-                lock.lock()
-                created += 1
-                lock.unlock()
-                return appSession
-            }
-        }
+        let appSession = makeAppSession()
+        let step = makeStep { $0.urlSession = { appSession } }
 
-        send(step, makeModel(["a"]))
+        send(step, makeModel(["a", "b"]))
         waitUntil { step.pendingCount == 0 }
-        Thread.sleep(forTimeInterval: 0.1)
-        send(step, makeModel(["b"]))
-        waitUntil { StubURLProtocol.requests.count == 2 }
-        lock.lock()
-        XCTAssertEqual(created, 2)
-        lock.unlock()
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
 
         /// creating a task on an invalidated session raises an exception
         let appRequest = expectation(description: "app request")
@@ -932,13 +920,28 @@ class SendStepTests: XCTestCase {
         wait(for: [appRequest], timeout: 5)
     }
 
-    func testAppIsAskedForANewSessionAfterIdleTime() throws {
-        var policy = self.policy
-        policy.maxIdleTime = 0.3
+    func testAppIsAskedForItsSessionBeforeEachRequest() {
+        StubURLProtocol.reset([.status(503, [:]), .status(200, [:])])
+        let asked = expectation(description: "asked")
+        asked.expectedFulfillmentCount = 3
+        let step = makeStep { ec in
+            ec.urlSession = {
+                asked.fulfill()
+                return self.makeAppSession()
+            }
+        }
+        /// "a" is sent twice
+        send(step, makeModel(["a", "b"]))
+        waitUntil { step.pendingCount == 0 }
+        XCTAssertEqual(sentFiles(), ["a", "a", "b"])
+        wait(for: [asked], timeout: 1)
+    }
+
+    func testReplacedAppSessionIsInvalidated() throws {
         let server = try LocalServer(.answerOnce)
         waitUntil { server.port != nil }
         let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
-        let step = makeStep(policy: policy) { ec in
+        let step = makeStep { ec in
             ec.urlSession = {
                 let config = URLSessionConfiguration.ephemeral
                 config.connectionProxyDictionary = [:]
@@ -949,9 +952,8 @@ class SendStepTests: XCTestCase {
         waitUntil { server.requests == 1 }
         waitUntil { step.pendingCount == 0 }
         let first = step.currentSession(of: host)
-        Thread.sleep(forTimeInterval: 0.5)
 
-        /// over the first connection, which is dead by now, "b" would be lost
+        /// over the first connection, which the server closes on the next request, "b" would be lost
         send(step, makeModel(["b"], host: "http://\(host)"))
         waitUntil { server.requests == 2 }
         waitUntil { step.pendingCount == 0 }
@@ -960,25 +962,92 @@ class SendStepTests: XCTestCase {
         }
     }
 
-    func testAppSessionStaysValidWhileAnotherHostUsesIt() {
-        var policy = self.policy
-        policy.maxIdleTime = 0.4
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [StubURLProtocol.self]
-        let shared = URLSession(configuration: config)
-        let lock = NSLock()
-        var created = 0
-        let step = makeStep(policy: policy) { ec in
+    /// Creating a request on an invalidated session raises an exception. Up to version 3.2, the SDK invalidated each session after one request,
+    /// so an app could do it too
+    func testAppMayInvalidateASessionAfterItsRequest() {
+        final class Delegate: NSObject, URLSessionTaskDelegate {
+            func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+                session.finishTasksAndInvalidate()
+            }
+        }
+        let step = makeStep { $0.urlSession = { self.makeAppSession(delegate: Delegate()) } }
+        for name in ["a", "b"] {
+            send(step, makeModel([name]))
+            waitUntil { step.pendingCount == 0 }
+            settle()
+        }
+        XCTAssertEqual(sentFiles(), ["a", "b"])
+    }
+
+    func testAppMayInvalidateItsLastSessionBeforeItReturnsANewOne() {
+        var last: URLSession?
+        let step = makeStep { ec in
             ec.urlSession = {
-                lock.lock()
-                defer { lock.unlock() }
-                created += 1
-                return created <= 2 ? shared : URLSession(configuration: config)
+                last?.finishTasksAndInvalidate()
+                let session = self.makeAppSession()
+                last = session
+                return session
+            }
+        }
+        /// the session of one host is invalidated when the other host needs one
+        for (name, host) in [("a1", "https://a.test"), ("b1", "https://b.test"), ("a2", "https://a.test"), ("b2", "https://b.test")] {
+            send(step, makeModel([name], host: host))
+            waitUntil { step.pendingCount == 0 }
+        }
+        XCTAssertEqual(sentFiles(), ["a1", "b1", "a2", "b2"])
+    }
+
+    func testAppMayCancelItsSessionWhileARequestIsConnecting() throws {
+        /// the TLS handshake never completes
+        let server = try LocalServer(.silent)
+        waitUntil { server.port != nil }
+        let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+        let step = makeStep { ec in
+            ec.urlSession = {
+                let config = URLSessionConfiguration.ephemeral
+                config.connectionProxyDictionary = [:]
+                return URLSession(configuration: config)
+            }
+        }
+        send(step, makeModel([fileName(daysAgo: 0.1)], host: "https://\(host)"))
+        waitUntil { server.connectionCount == 1 }
+        step.currentSession(of: host)?.invalidateAndCancel()
+
+        /// the request did not go out, so it is sent again
+        waitUntil { server.connectionCount == 2 }
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testRequestsOfTheAppGoOnWhenItsSessionIsReplaced() {
+        StubURLProtocol.reset([.status(200, [:])], delay: 0.3)
+        let step = makeStep { $0.urlSession = { self.makeAppSession() } }
+        send(step, makeModel(["a"]))
+        waitUntil { step.pendingCount == 0 }
+
+        let session = step.currentSession(of: collectHost)
+        let answered = expectation(description: "answered")
+        session?.dataTask(with: URL(string: "https://collect.test/app")!) { _, response, error in
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, "\(String(describing: error))")
+            answered.fulfill()
+        }.resume()
+        send(step, makeModel(["b"]))
+        waitUntil { step.currentSession(of: self.collectHost) !== session }
+        wait(for: [answered], timeout: 5)
+        waitUntil { step.pendingCount == 0 }
+    }
+
+    func testAppSessionStaysValidWhileAnotherHostUsesIt() {
+        let shared = makeAppSession()
+        var asked = 0
+        let step = makeStep { ec in
+            ec.urlSession = {
+                asked += 1
+                return asked == 3 ? self.makeAppSession() : shared
             }
         }
         send(step, makeModel(["a1"], host: "https://a.test"))
         waitUntil { step.pendingCount == 0 }
-        Thread.sleep(forTimeInterval: 0.5)
         send(step, makeModel(["b1"], host: "https://b.test"))
         waitUntil { step.pendingCount == 0 }
 
