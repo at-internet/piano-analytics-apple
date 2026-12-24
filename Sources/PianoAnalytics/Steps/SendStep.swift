@@ -181,7 +181,9 @@ final class SendStep: Step {
         }
 
         /// nil when the metrics do not tell, e.g. for a request loaded by a custom URLProtocol.
-        /// A server that answers with a 307 or a 308 did not process the request: it asks to send it to another address
+        /// A server that answers with a 307 or a 308 did not process the request: it asks to send it to another address.
+        /// A request that fails at the very moment its connection opens may go out without a start date. A known networkProtocolName
+        /// does not tell either: it is also set when the certificate of the server is refused, and those events must be kept
         var requestStarted: Bool? {
             let loads = self.loads
             return loads.isEmpty ? nil : loads.contains {
@@ -376,6 +378,7 @@ final class SendStep: Step {
     /// which nothing tells, and creating a request on an invalidated session raises an exception.
     /// URLSession.shared can't be renewed, so the SDK uses its own session with the same configuration instead. But only the shared one
     /// loads requests with the URLProtocol classes the app registered, e.g. to answer them in its tests: it is kept as long as they do.
+    /// The system does not tell which ones are registered, so one registered after a request went over a connection is not used.
     /// The SDK uses its own session again, except when the open connection may be dead: a request sent over it would fail
     /// as if it had gone out, so it could not be sent again.
     /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones

@@ -42,7 +42,8 @@ extension PA {
         ///   With several collect domains on one address, a server may also refuse the events to one of them.
         ///
         /// `URLSession.shared` has none of these problems: after the first request to a host, the SDK uses a session of its own
-        /// with the same configuration, unless a `URLProtocol` the app registered loads the requests.
+        /// with the same configuration, unless a `URLProtocol` the app registered loads the requests. Register it before that request,
+        /// i.e. before the first event: one registered later is not used, and the events go to the server.
         /// An app may invalidate a session it returned, but must not return it any more: creating a request on it raises an exception.
         /// With `waitsForConnectivity`, set a short `timeoutIntervalForResource`: it is the only limit of the wait, 7 days by default,
         /// and the other events to the host wait meanwhile. On an Apple Watch, the SDK then can't tell a host that does not answer
