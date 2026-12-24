@@ -238,12 +238,13 @@ final class LocalServer {
     private var received = 0
     private var closed = 0
 
-    init(_ behavior: Behavior) throws {
+    /// - Parameter behaviors: one per connection, the last one repeats
+    init(_ behaviors: Behavior...) throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
         listener.newConnectionHandler = { [weak self] connection in
-            self?.accept(connection, behavior)
+            self?.accept(connection, behaviors)
         }
         listener.start(queue: .global())
     }
@@ -253,8 +254,9 @@ final class LocalServer {
         connections.forEach { $0.cancel() }
     }
 
-    private func accept(_ connection: NWConnection, _ behavior: Behavior) {
+    private func accept(_ connection: NWConnection, _ behaviors: [Behavior]) {
         lock.lock()
+        let behavior = behaviors[min(connections.count, behaviors.count - 1)]
         connections.append(connection)
         lock.unlock()
         connection.start(queue: .global())
@@ -681,6 +683,12 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(request.headers["User-Agent"], "TestAgent")
         let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         XCTAssertEqual(query, [URLQueryItem(name: "file", value: "a"), URLQueryItem(name: "test", value: "query")])
+    }
+
+    func testEmptyUserAgentIsNotSent() throws {
+        send(makeStep(), makeModel(["a"]))
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        XCTAssertNotEqual(try XCTUnwrap(StubURLProtocol.requests.first).headers["User-Agent"], "")
     }
 
     func testHTTPProviderIsAskedForEveryRequest() {
@@ -1137,6 +1145,29 @@ class SendStepTests: XCTestCase {
         }
     }
 
+    func testAppSessionIsNotTakenForOneOfTheSDK() throws {
+        let server = try LocalServer(.answerOnce)
+        waitUntil { server.port != nil }
+        let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let own = URLSession(configuration: config)
+        /// the SDK replaces the second one by its own
+        var returned = [URLSession.shared, .shared, own, .shared]
+        let step = makeStep { $0.urlSession = { returned.removeFirst() } }
+        var sessions: [URLSession] = []
+        for (index, name) in ["a", "b", "c", "d"].enumerated() {
+            send(step, makeModel([name], host: "http://\(host)"))
+            waitUntil { server.requests == index + 1 }
+            waitUntil { step.pendingCount == 0 }
+            sessions.append(try XCTUnwrap(step.currentSession(of: host)))
+        }
+        XCTAssertFalse(sessions[1] === URLSession.shared)
+        XCTAssertTrue(sessions[2] === own)
+        /// the app may have invalidated it: a request on it would raise an exception
+        XCTAssertFalse(sessions[3] === own)
+    }
+
     func testAppSessionStaysValidWhileAnotherHostUsesIt() {
         let shared = makeAppSession()
         var asked = 0
@@ -1430,6 +1461,18 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "b", "b", "c"])
     }
 
+    func testBrokenAnswerBetweenLostRequestsDoesNotPauseTheHost() throws {
+        for status in [200, 404] {
+            let server = try LocalServer(.closeAfterReading, .breakOff(status), .closeAfterReading, .answerOnce)
+            waitUntil { server.port != nil }
+            let step = makeImpatientStep()
+            send(step, makeModel(["a", "b", "c", "d"], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+            /// the host answered "b", even if the end of the answer is missing
+            waitUntil { step.pendingCount == 0 }
+            XCTAssertEqual(server.requests, 4, "\(status)")
+        }
+    }
+
     func testRequestsInARowShareAConnection() throws {
         let server = try LocalServer(.answerOnce)
         waitUntil { server.port != nil }
@@ -1504,6 +1547,37 @@ class SendStepTests: XCTestCase {
             deleteOfflineData(step)
             waitUntil { step.pendingCount == 0 }
         }
+    }
+
+    /// The new address read the event: it may have processed it
+    func testRedirectToAServerThatReadsTheEventIsNotRetried() throws {
+        for behavior in [LocalServer.Behavior.closeAfterReading, .breakOff(200), .breakOff(404)] {
+            let target = try LocalServer(behavior)
+            waitUntil { target.port != nil }
+            let server = try LocalServer(.redirect(307, to: "http://127.0.0.1:\(try XCTUnwrap(target.port))/"))
+            waitUntil { server.port != nil }
+            let step = makeImpatientStep()
+            send(step, makeModel(["a"], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+            waitUntil { target.requests == 1 }
+            waitUntil { step.pendingCount == 0 }
+            settle()
+            XCTAssertEqual(target.requests, 1, "\(behavior)")
+            XCTAssertFalse(fileExists("a"), "\(behavior)")
+        }
+    }
+
+    func testServerErrorOfTheNewAddressIsRetried() throws {
+        let target = try LocalServer(.breakOff(503))
+        waitUntil { target.port != nil }
+        let server = try LocalServer(.redirect(307, to: "http://127.0.0.1:\(try XCTUnwrap(target.port))/"))
+        waitUntil { server.port != nil }
+        let step = makeImpatientStep()
+        let name = fileName(daysAgo: 0.1)
+        send(step, makeModel([name], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+        waitUntil { target.requests == 3 }
+        waitUntil { fileExists(name) }
+        deleteOfflineData(step)
+        waitUntil { step.pendingCount == 0 }
     }
 
     func testRedirectWithoutAnAddressIsNoDelivery() {
@@ -3050,6 +3124,18 @@ class StorageStepTests: XCTestCase {
         }
     }
 
+    func testUnknownStorageModeCountsAsNever() throws {
+        for (mode, memoryOnly) in [("unknown", true), (OfflineStorageMode.Never.rawValue, true), (OfflineStorageMode.Required.rawValue, false)] {
+            let storage = StorageStep(directory: try makeDirectory())
+            var m = Model()
+            m.configuration.set(ConfigurationKey.OfflineStorageMode, value: mode)
+            m.configuration.set(ConfigurationKey.OfflineEncryptionMode, value: EncryptionMode.None.rawValue)
+            m.builtModel = BuiltModel(uri: "https://collect.test/event", body: nil, chunks: ["{}"], mustBeSaved: false)
+            XCTAssertTrue(storage.processSendEvents(m: &m, p: nil))
+            XCTAssertEqual(m.storage.values.map(\.memoryOnly), [memoryOnly], mode)
+        }
+    }
+
     func testDeleteOfflineDataKeepsTheRemainingDays() throws {
         let directory = try makeDirectory()
         let storage = StorageStep(directory: directory)
@@ -3091,11 +3177,13 @@ class StorageStepTests: XCTestCase {
             default: return .data(content)
             }
         })
-        let files = (0..<4).map { _ in storage.makeFileName() }
+        let files = (0..<5).map { _ in storage.makeFileName() }
         try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: directory.appendingPathComponent(files[0]))
         try Data("sealed-locked".utf8).write(to: directory.appendingPathComponent(files[1]))
         try Data("sealed-lost-key".utf8).write(to: directory.appendingPathComponent(files[2]))
         try Data("{\"uri\":\"https://coll".utf8).write(to: directory.appendingPathComponent(files[3]))
+        /// not UTF-8
+        try Data([0xff, 0xfe]).write(to: directory.appendingPathComponent(files[4]))
 
         let stored = storage.readData(in: directory)
 
@@ -3186,6 +3274,22 @@ class StorageStepTests: XCTestCase {
         try Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8).write(to: directory.appendingPathComponent(name))
         XCTAssertTrue(storage.readData(in: directory).isEmpty)
         XCTAssertEqual(try names(in: directory), [name])
+    }
+
+    func testTemporaryFileOfARecoveredEventIsLeftAlone() throws {
+        let directory = try makeDirectory()
+        let storage = StorageStep()
+        let name = storage.makeFileName()
+        let (file, temporary) = (directory.appendingPathComponent(name), directory.appendingPathComponent("." + name))
+        let content = Data("{\"uri\":\"https://collect.test/event\",\"body\":\"kept\"}".utf8)
+        try content.write(to: temporary)
+        XCTAssertEqual(storage.readData(in: directory).count, 1)
+
+        /// SendStep sent it, without success, and is writing it back under the same name
+        try FileManager.default.removeItem(at: file)
+        try content.write(to: temporary)
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
+        XCTAssertEqual(try names(in: directory), ["." + name])
     }
 
     func testLeftoverTemporaryFileDoesNotReplaceTheFinalOne() throws {
