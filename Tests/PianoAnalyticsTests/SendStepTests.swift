@@ -1062,6 +1062,66 @@ class SendStepTests: XCTestCase {
         waitUntil { step.pendingCount == 0 }
     }
 
+    /// The app can't be asked for another one, and an event sent over a connection that died is lost
+    func testSharedSessionIsReplacedOnceItOpenedAConnection() throws {
+        let server = try LocalServer(.answerOnce)
+        waitUntil { server.port != nil }
+        let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+        var policy = self.policy
+        policy.maxIdleTime = 0.2
+        let step = makeStep(policy: policy) { $0.urlSession = { URLSession.shared } }
+        var sessions: [URLSession] = []
+        for (index, name) in ["a", "b", "c"].enumerated() {
+            send(step, makeModel([name], host: "http://\(host)"))
+            waitUntil { server.requests == index + 1 }
+            waitUntil { step.pendingCount == 0 }
+            sessions.append(try XCTUnwrap(step.currentSession(of: host)))
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        XCTAssertTrue(sessions[0] === URLSession.shared)
+        XCTAssertFalse(sessions[1] === URLSession.shared)
+        /// and that one is renewed as any session of the SDK
+        XCTAssertFalse(sessions[2] === sessions[1])
+        XCTAssertFalse(sessions[2] === URLSession.shared)
+        XCTAssertEqual(sessions[2].configuration.timeoutIntervalForRequest, URLSession.shared.configuration.timeoutIntervalForRequest)
+    }
+
+    /// Only the shared session uses them: with another one, an app that answers the requests in its tests would send real events
+    func testSharedSessionIsKeptForTheURLProtocolsOfTheApp() {
+        URLProtocol.registerClass(StubURLProtocol.self)
+        defer { URLProtocol.unregisterClass(StubURLProtocol.self) }
+        StubURLProtocol.reset([.status(200, [:]), .failure(.timedOut), .status(200, [:])])
+        var policy = self.policy
+        policy.maxIdleTime = 0
+        let step = makeStep(policy: policy) { $0.urlSession = { URLSession.shared } }
+        for name in ["a", "b", "c"] {
+            send(step, makeModel([name]))
+            waitUntil { step.pendingCount == 0 }
+            XCTAssertTrue(step.currentSession(of: collectHost) === URLSession.shared, name)
+        }
+        XCTAssertEqual(sentFiles(), ["a", "b", "c"])
+    }
+
+    func testAppMayReturnTheSharedSessionAfterItsOwn() throws {
+        let server = try LocalServer(.answerOnce)
+        waitUntil { server.port != nil }
+        let host = "127.0.0.1:\(try XCTUnwrap(server.port))"
+        var own: URLSession? = URLSession(configuration: .ephemeral)
+        let step = makeStep { ec in
+            ec.urlSession = {
+                /// a request on it would now raise an exception
+                defer { own = nil }
+                return own ?? URLSession.shared
+            }
+        }
+        for (index, name) in ["a", "b"].enumerated() {
+            send(step, makeModel([name], host: "http://\(host)"))
+            waitUntil { server.requests == index + 1 }
+            waitUntil { step.pendingCount == 0 }
+            step.currentSession(of: host)?.invalidateAndCancel()
+        }
+    }
+
     func testAppSessionStaysValidWhileAnotherHostUsesIt() {
         let shared = makeAppSession()
         var asked = 0

@@ -37,9 +37,12 @@ extension PA {
         ///   The SDK invalidates a session when it gets the next one, so never return an earlier session again;
         /// - or the same session every time, so that its open connections are used again. The SDK never invalidates it.
         ///   But then the SDK can't make it open a new connection: an event sent over a connection that died is lost,
-        ///   and with HTTP/2 so may be the next ones, until the session notices.
+        ///   and with HTTP/2 so may be the next ones, until the session notices. The same happens to an event sent just when the server
+        ///   closes the idle connection: with one event every 5 s and a server that closes after 5 s, a quarter of them or more may be lost.
         ///   With several collect domains on one address, a server may also refuse the events to one of them.
         ///
+        /// `URLSession.shared` has none of these problems: after the first request to a host, the SDK uses a session of its own
+        /// with the same configuration, unless a `URLProtocol` the app registered loads the requests.
         /// An app may invalidate a session it returned, but must not return it any more: creating a request on it raises an exception.
         /// With `waitsForConnectivity`, set a short `timeoutIntervalForResource`: it is the only limit of the wait, 7 days by default,
         /// and the other events to the host wait meanwhile.

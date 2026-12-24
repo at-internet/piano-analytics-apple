@@ -116,6 +116,10 @@ final class SendStep: Step {
         /// Not shared with other hosts: over HTTP/2, URLSession uses one connection for hosts with the same address and certificate,
         /// and some servers refuse the requests to the other host with a 421
         var session: URLSession?
+        /// The session was made by the SDK, so nothing else invalidates it
+        var ownsSession = false
+        /// A request went over a connection, so no URLProtocol of the app loads them
+        var usesConnections = false
         /// The last request got no answer, or a 421: over HTTP/2, the next ones would use the same connection
         var needsNewSession = false
         var pending: [Request] = []
@@ -348,20 +352,25 @@ final class SendStep: Step {
 
     /// The session of the next request. An app that provides sessions is asked each time: it may have invalidated the last one,
     /// which nothing tells, and creating a request on an invalidated session raises an exception.
+    /// URLSession.shared can't be renewed, so the SDK uses its own session with the same configuration instead. But only the shared one
+    /// loads requests with the URLProtocol classes the app registered, e.g. to answer them in its tests: it is kept as long as they do.
     /// The SDK uses its own session again, except when the open connection may be dead: a request sent over it would fail
     /// as if it had gone out, so it could not be sent again.
     /// Only a new session surely opens a new connection: URLSession.flush and reset keep using the open ones
     private final func session(for queue: HostQueue) -> URLSession {
         let oldSession = queue.session
+        let appSession = extendedConfiguration.urlSession?()
         let session: URLSession
-        if let appSession = extendedConfiguration.urlSession?() {
+        if let appSession = appSession, appSession !== URLSession.shared || !queue.usesConnections {
             session = appSession
-        } else if let oldSession = oldSession, let lastDate = queue.lastRequestDate, !queue.needsNewSession,
+            queue.ownsSession = false
+        } else if let oldSession = oldSession, queue.ownsSession, let lastDate = queue.lastRequestDate, !queue.needsNewSession,
                   (0...policy.maxIdleTime).contains(Date().timeIntervalSince(lastDate)) {
             /// a negative time means that the clock was set back: the idle time is unknown
             session = oldSession
         } else {
-            session = URLSession(configuration: sessionConfiguration)
+            session = URLSession(configuration: appSession?.configuration ?? sessionConfiguration)
+            queue.ownsSession = true
         }
         queue.session = session
         /// an app may return the same session every time, or for several hosts: it must stay valid as long as it is used
@@ -549,13 +558,17 @@ final class SendStep: Step {
         let observer = MetricsObserver(sessionDelegate: session.delegate)
         let task = session.dataTask(with: urlRequest) { _, response, error in
             self.sendStepWorkingQueue.async {
+                /// also after a request that was cancelled: it may have hung on a dead connection
                 let statusCode = (response as? HTTPURLResponse)?.statusCode
+                queue.needsNewSession = statusCode == nil || statusCode == 421
+                let requestStarted = observer.requestStarted
+                if requestStarted != nil {
+                    queue.usesConnections = true
+                }
                 if statusCode != nil {
                     queue.lostRequests = 0
                 }
-                /// also after a request that was cancelled: it may have hung on a dead connection
-                queue.needsNewSession = statusCode == nil || statusCode == 421
-                let outcome = SendStep.outcome(response: response, error: error, requestStarted: observer.requestStarted,
+                let outcome = SendStep.outcome(response: response, error: error, requestStarted: requestStarted,
                                                hasNetwork: self.hasNetwork(for: configuration),
                                                waitsForConnectivity: configuration.waitsForConnectivity)
                 self.handle(outcome, of: request, in: queue)
