@@ -68,6 +68,8 @@ extension PA {
         public var undeliveredEventLifetime: TimeInterval? = 24 * 60 * 60
 
         /// Configure HTTP provider
+        ///
+        /// Asked for its headers and query before each request, also when the SDK sends one again. The next events wait for its answer.
         public var httpProvider: CustomHTTPProvider? = nil
 
         /// JSON writing options for events serialization

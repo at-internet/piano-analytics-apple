@@ -39,7 +39,7 @@ public protocol PianoAnalyticsWorkProtocol {
     /// Stored data includes the events of this call. Data handed over by an earlier call is not included:
     /// it is sent whatever this method returns. Data not delivered before the app was launched again is included once more.
     /// Data that is not handed over stays stored and comes with the next call. An app that sends it by itself
-    /// must delete its files, or it would be sent twice.
+    /// must delete its files, or it would be sent twice: data whose file was deleted is not sent, whatever this method returns.
     ///
     /// - Parameter built: built data
     /// - Parameter stored: stored data, by file URL
@@ -381,6 +381,7 @@ public final class PianoAnalytics {
     /// When the visitor opted out and `sendEventWhenOptout` is off, it is deleted instead.
     /// When opting out is only the default mode, it is neither sent nor deleted.
     /// An app that uses PianoConsents must initialize it before this call: until then, the SDK does not know the choice of the visitor.
+    /// The data is sent after this call returns. When sending to a host failed shortly before, its data waits for the end of a pause.
     ///
     /// - Parameter config: custom config used only for this action
     /// - Parameter p: protocol to leave customer handling
@@ -398,8 +399,8 @@ public final class PianoAnalytics {
 
     /// Delete offline data stored on device and keep only remaining days
     ///
-    /// Events tracked just before this call and not sent yet are deleted too, even when the device is online,
-    /// unless `remaining` keeps them.
+    /// Events that are not sent yet are deleted too, even when the device is online: those tracked just before this call,
+    /// and those `sendOfflineData` was called for just before. Only `remaining` keeps them.
     ///
     /// - Parameter remaining: age of data which have to be kept (in days). Without it, everything is deleted
     public final func deleteOfflineData(remaining: Int? = nil) {
