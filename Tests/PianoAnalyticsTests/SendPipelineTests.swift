@@ -406,6 +406,8 @@ class SendPipelineTests: XCTestCase {
 
     func testOptoutThroughPianoConsentsDeletesUnsentEventsOnTheNextCall() throws {
         PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        /// where PianoConsents stores the consents when the app gives it no storage: once it is initialized, they are up to date
+        userDefaults.set(Data(), forKey: "io.piano.consents.consents")
         for call in ["event", "sendOfflineData"] {
             try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
             start(.Always, sendEventWhenOptout: false)

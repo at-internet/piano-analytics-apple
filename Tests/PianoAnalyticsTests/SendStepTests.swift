@@ -23,6 +23,7 @@
 //  SOFTWARE.
 //
 
+import CryptoKit
 import Network
 import XCTest
 @testable import PianoAnalytics
@@ -2727,6 +2728,35 @@ class StorageStepTests: XCTestCase {
         try write("second")
         XCTAssertEqual(storage.readData(in: directory).values.first?.body, "second")
         pending = [:]
+    }
+
+    func testFilesAreEncryptedByDefault() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = StorageStep(directory: directory)
+        let file = directory.appendingPathComponent(storage.makeFileName())
+        let model = BuiltModel(uri: "https://collect.test/event", body: "{\"events\":[\"secret\"]}", chunks: nil, mustBeSaved: false)
+
+        if storage.restoreData(model, key: file.absoluteString, encryptionMode: .Force) {
+            XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("secret"))
+            XCTAssertEqual(StorageStep(directory: directory).readData(in: directory).values.first?.body, model.body)
+        } else {
+            /// no key, e.g. in an unsigned macOS process
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+        }
+    }
+
+    func testFileWhoseKeyMayComeBackIsKept() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = StorageStep(directory: directory)
+        let file = directory.appendingPathComponent(storage.makeFileName())
+        let sealed = try XCTUnwrap(Crypt.seal("{\"uri\":\"https://collect.test/event\",\"body\":\"{}\"}", using: SymmetricKey(size: .bits256)))
+        try Data(sealed.utf8).write(to: file)
+
+        XCTAssertTrue(storage.readData(in: directory).isEmpty)
+        /// with a keychain, the key is known to be another one, and the file can never be read. An unsigned macOS process has none
+        XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), Crypt.decrypt(data: sealed) == .keyUnavailable)
     }
 
     func testFileWrittenBackIsNotDecryptedAgain() throws {
