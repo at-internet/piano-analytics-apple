@@ -35,7 +35,7 @@ import Network
 /// While the device is offline, every queue pauses.
 ///
 /// The stored file of a request is deleted right before the request goes out, so that an app kill can't make it go out twice.
-/// The request is sent again, and stored until then, only when it surely never went out or when the server answered 408, 421, 429 or 5xx.
+/// The request is sent again, and stored until then, only when it surely never went out or when the server answered 307, 308, 408, 421, 429 or 5xx.
 /// A server may have processed the events before a 5xx: this is the only case that may duplicate them.
 /// The events of the `never` storage mode wait in memory only and are dropped after the last attempt.
 /// They do not wait for the end of a pause, as an app kill would lose them, unless the server asked to wait.
@@ -66,7 +66,7 @@ final class SendStep: Step {
     enum Outcome: Equatable {
         /// Server accepted the events
         case delivered
-        /// The events never went out, or the server asks to send them again with a 408, 421, 429 or 5xx
+        /// The events never went out, or the server asks to send them again with a 307, 308, 408, 421, 429 or 5xx
         case notDelivered(retryAfter: TimeInterval?)
         /// The device has no usable network: the request did not go out
         case offline
@@ -289,10 +289,11 @@ final class SendStep: Step {
                         waitsForConnectivity: Bool = false) -> Outcome {
         if let response = response as? HTTPURLResponse {
             switch response.statusCode {
+            case 307, 308, 408, 421, 429, 500...599:
+                /// a 307 or a 308 is the last answer when URLSession did not follow it: without an address, or when the app refused
+                return .notDelivered(retryAfter: retryAfter(response))
             case 200...399:
                 return .delivered
-            case 408, 421, 429, 500...599:
-                return .notDelivered(retryAfter: retryAfter(response))
             default:
                 /// other 4xx: the request itself is wrong and fails the same way every time
                 return .rejected

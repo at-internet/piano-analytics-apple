@@ -488,7 +488,7 @@ class SendStepTests: XCTestCase {
         for code in [200, 204, 302] {
             XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .delivered, "\(code)")
         }
-        for code in [408, 421, 429, 500, 502, 503, 504] {
+        for code in [307, 308, 408, 421, 429, 500, 502, 503, 504] {
             XCTAssertEqual(SendStep.outcome(response: http(code), error: nil, requestStarted: true), .notDelivered(retryAfter: nil), "\(code)")
         }
         for code in [400, 401, 403, 404, 413] {
@@ -1503,6 +1503,45 @@ class SendStepTests: XCTestCase {
             XCTAssertEqual(fileExists(name), requests > 1, "\(status)")
             deleteOfflineData(step)
             waitUntil { step.pendingCount == 0 }
+        }
+    }
+
+    func testRedirectWithoutAnAddressIsNoDelivery() {
+        for status in [307, 308] {
+            StubURLProtocol.reset([.status(status, [:]), .status(200, [:])])
+            send(makeStep(), makeModel(["a"]))
+            waitUntil { StubURLProtocol.requests.count == 2 }
+            waitUntil { !fileExists("a") }
+        }
+    }
+
+    func testRedirectTheAppRefusesIsNoDelivery() throws {
+        final class Delegate: NSObject, URLSessionTaskDelegate {
+            func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                completionHandler(nil)
+            }
+        }
+        /// after a 302, the server may have processed the request
+        for (status, requests) in [(307, 3), (308, 3), (302, 1)] {
+            let target = try LocalServer(.answerOnce)
+            waitUntil { target.port != nil }
+            let server = try LocalServer(.redirect(status, to: "http://127.0.0.1:\(try XCTUnwrap(target.port))/"))
+            waitUntil { server.port != nil }
+            let config = URLSessionConfiguration.ephemeral
+            config.connectionProxyDictionary = [:]
+            let session = URLSession(configuration: config, delegate: Delegate(), delegateQueue: nil)
+            let step = makeStep { $0.urlSession = { session } }
+            let name = fileName(daysAgo: 0.1)
+            send(step, makeModel([name], host: "http://127.0.0.1:\(try XCTUnwrap(server.port))"))
+            waitUntil { server.requests == requests }
+            settle()
+            XCTAssertEqual(server.requests, requests, "\(status)")
+            XCTAssertEqual(target.requests, 0, "\(status)")
+            XCTAssertEqual(fileExists(name), requests > 1, "\(status)")
+            deleteOfflineData(step)
+            waitUntil { step.pendingCount == 0 }
+            session.finishTasksAndInvalidate()
         }
     }
 
