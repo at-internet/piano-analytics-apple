@@ -248,7 +248,7 @@ final class SendStep: Step {
     private final var offlineID = 0
     /// Minimum time between two requests of the backlog, from offlineSendInterval
     private final var interval: TimeInterval = 0
-    /// No request may go out once the visitor opted out through PianoConsents
+    /// No request may go out once the visitor opted out through PianoConsents, not even those that wait since before this was set
     private final var stopsAfterOptout = false
     /// Started by the first request. Updated on sendStepWorkingQueue; without a usable network until the first update
     private final var pathMonitor: NWPathMonitor?
@@ -429,7 +429,7 @@ final class SendStep: Step {
     }
 
     /// - Parameter new: keys of the requests stored by this call
-    private final func enqueue(_ stored: [String: BuiltModel], new: Set<String>, conf: Configuration, stopsAfterOptout: Bool) {
+    private final func enqueue(_ stored: [String: BuiltModel], new: Set<String>, conf: Configuration) {
         let userAgent = conf.get(ConfigurationKey.CustomUserAgent)
         let interval = Double(conf.get(ConfigurationKey.OfflineSendInterval).toInt()) / 1000
         let encryptionMode = EncryptionMode(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
@@ -440,7 +440,6 @@ final class SendStep: Step {
 
         sendStepWorkingQueue.async {
             self.interval = max(interval, 0)
-            self.stopsAfterOptout = stopsAfterOptout
             /// a flush comes from a new event or from the app: the network may be back
             self.endOfflinePause()
             for (key, created) in self.storage.chronologicalOrder(Array(added.keys)) {
@@ -865,10 +864,27 @@ final class SendStep: Step {
         processNext(queue)
     }
 
+    /// PrivacyStep runs first and tells it for each call
+    private final func updateStopsAfterOptout(_ m: Model) {
+        let stopsAfterOptout = m.stopsAfterOptout
+        sendStepWorkingQueue.async {
+            self.stopsAfterOptout = stopsAfterOptout
+        }
+    }
+
     // MARK: Step Implementation
 
+    func processSetConfig(m: inout Model) {
+        updateStopsAfterOptout(m)
+    }
+
+    func processUpdatePrivacyContext(m: inout Model) {
+        updateStopsAfterOptout(m)
+    }
+
     func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
-        enqueue(m.storage, new: m.newStorageKeys, conf: m.configuration, stopsAfterOptout: m.stopsAfterOptout)
+        updateStopsAfterOptout(m)
+        enqueue(m.storage, new: m.newStorageKeys, conf: m.configuration)
         return true
     }
 

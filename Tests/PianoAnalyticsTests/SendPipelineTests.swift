@@ -102,8 +102,9 @@ class SendPipelineTests: XCTestCase {
     }
 
     /// The part of the steps of PianoAnalytics that events go through
+    /// - Parameter configurationFile: the configuration comes from the file of the app, which makes no call to set it
     private func start(_ mode: OfflineStorageMode, sendEventWhenOptout: Bool = true, privacyDefaultMode: String = PA.Privacy.Mode.OptIn.Name,
-                       offlineSendInterval: Int = 0, minPause: TimeInterval = 5) {
+                       offlineSendInterval: Int = 0, minPause: TimeInterval = 5, configurationFile: Bool = false) {
         var ec = PA.ExtendedConfiguration()
         ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
         var policy = SendStep.Policy()
@@ -116,7 +117,7 @@ class SendPipelineTests: XCTestCase {
             storage, OnBeforeSendCallStep(sendStep), sendStep
         ])
 
-        let model = Model()
+        var model = Model()
         model.configuration = ConfigurationBuilder()
             .withCollectDomain("collect.test")
             .withSite(1)
@@ -126,7 +127,11 @@ class SendPipelineTests: XCTestCase {
             .enableSendEventWhenOptout(sendEventWhenOptout)
             .withPrivacyDefaultMode(privacyDefaultMode)
             .build()
-        push(.SetConfig, model)
+        if configurationFile {
+            configuration.processSetConfig(m: &model)
+        } else {
+            push(.SetConfig, model)
+        }
     }
 
     /// Returns once the working queue is done
@@ -438,7 +443,7 @@ class SendPipelineTests: XCTestCase {
             let message = "\(mode) \(option) \(lastCall)"
             try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
             StubURLProtocol.reset([.status(503, [:]), .status(503, [:]), .status(503, [:]), .status(200, [:])])
-            start(.Required, sendEventWhenOptout: option, minPause: 0.5)
+            start(.Required, sendEventWhenOptout: option, minPause: 0.5, configurationFile: true)
             track("a")
             track("b")
             waitUntil { StubURLProtocol.requests.count == 3 }
@@ -451,6 +456,44 @@ class SendPipelineTests: XCTestCase {
             waitUntil { sendStep.pendingCount == 0 }
             XCTAssertEqual(StubURLProtocol.requests.count, 3 + sent, message)
             XCTAssertEqual(files(), [], message)
+        }
+    }
+
+    /// The events that wait follow the last configuration and privacy mode, not those of the call that queued them
+    func testChangesAfterTheLastEventApplyToTheEventsThatWait() throws {
+        func turnOption(_ on: Bool) {
+            let model = Model()
+            model.configuration = ConfigurationBuilder().enableSendEventWhenOptout(on).build()
+            push(.SetConfig, model)
+        }
+        let (optIn, noStorage) = (PA.Privacy.Mode.OptIn.Name, PA.Privacy.Mode.NoStorage.Name)
+        let cases: [(name: String, option: Bool, mode: String, change: () -> Void, sent: Int)] = [
+            ("option turned off", true, optIn, { turnOption(false) }, 0),
+            ("option turned on", false, optIn, { turnOption(true) }, 2),
+            ("no-storage mode left", false, noStorage, { self.setPrivacyMode(optIn) }, 0),
+            ("no-storage mode chosen", false, optIn, { self.setPrivacyMode(noStorage) }, 2),
+            ("custom mode created", false, optIn, {
+                let model = Model()
+                model.privacyModel = PrivacyModel(visitorMode: "custom", updateData: .CreateVisitorMode)
+                self.push(.UpdatePrivacyContext, model)
+            }, 0)
+        ]
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        for test in cases {
+            try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+            StubURLProtocol.reset([.status(503, [:]), .status(503, [:]), .status(503, [:]), .status(200, [:])])
+            start(.Required, sendEventWhenOptout: test.option, minPause: 0.5)
+            setPrivacyMode(test.mode)
+            track("a")
+            track("b")
+            waitUntil { StubURLProtocol.requests.count == 3 }
+            waitUntil { files().count == 2 }
+
+            test.change()
+            try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_OUT, products: .PA)
+            waitUntil { sendStep.pendingCount == 0 }
+            XCTAssertEqual(StubURLProtocol.requests.count, 3 + test.sent, test.name)
+            XCTAssertEqual(files(), [], test.name)
         }
     }
 

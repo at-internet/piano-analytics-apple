@@ -431,7 +431,14 @@ final class PrivacyStep: Step {
         return getVisitorMode()
     }
 
+    func processSetConfig(m: inout Model) {
+        m.stopsAfterOptout = mustStopAfterOptout()
+    }
+
     func processUpdatePrivacyContext(m: inout Model) {
+        defer {
+            m.stopsAfterOptout = mustStopAfterOptout()
+        }
         guard let privacyModel = m.privacyModel else {
             return
         }
