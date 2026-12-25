@@ -433,6 +433,8 @@ final class PrivacyStep: Step {
 
     func processSetConfig(m: inout Model) {
         m.stopsAfterOptout = mustStopAfterOptout()
+        /// sendEventWhenOptout may have been turned off for a visitor who opted out before
+        m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
     }
 
     func processUpdatePrivacyContext(m: inout Model) {

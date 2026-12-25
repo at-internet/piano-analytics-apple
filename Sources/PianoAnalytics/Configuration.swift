@@ -281,8 +281,8 @@ public final class ConfigurationBuilder {
     /// Allow hit sending when user is opt-out
     ///
     /// When it is off, the events of a visitor who opted out are not sent, and those recorded before but not sent yet are deleted:
-    /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents.
-    /// Until that call, they are not sent either, except the one that is being sent.
+    /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents
+    /// and when it is turned off for a visitor who opted out before. Until that call, they are not sent either, except the one that is being sent.
     /// When opting out is only the default mode, events are not sent either, but those recorded before are kept, see `withPrivacyDefaultMode`.
     /// An app that uses PianoConsents must initialize it before the first event and the first `sendOfflineData` call after each launch:
     /// until then, the SDK does not know the choice of the visitor and may send the events of one who opted out.

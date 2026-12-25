@@ -891,6 +891,11 @@ final class SendStep: Step {
 
     func processSetConfig(m: inout Model) {
         updateStopsAfterOptout(m)
+        if m.deletesOfflineData {
+            /// only the queued events: the app may initialize PianoConsents after it set the configuration,
+            /// and the stored events of a visitor who accepted there must stay
+            processDeleteOfflineData(m: &m)
+        }
     }
 
     func processUpdatePrivacyContext(m: inout Model) {

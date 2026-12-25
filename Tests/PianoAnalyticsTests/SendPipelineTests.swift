@@ -154,6 +154,12 @@ class SendPipelineTests: XCTestCase {
         push(.UpdatePrivacyContext, model)
     }
 
+    private func turnSendEventWhenOptout(_ on: Bool) {
+        let model = Model()
+        model.configuration = ConfigurationBuilder().enableSendEventWhenOptout(on).build()
+        push(.SetConfig, model)
+    }
+
     private func files() -> [String] {
         return (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
     }
@@ -461,15 +467,10 @@ class SendPipelineTests: XCTestCase {
 
     /// The events that wait follow the last configuration and privacy mode, not those of the call that queued them
     func testChangesAfterTheLastEventApplyToTheEventsThatWait() throws {
-        func turnOption(_ on: Bool) {
-            let model = Model()
-            model.configuration = ConfigurationBuilder().enableSendEventWhenOptout(on).build()
-            push(.SetConfig, model)
-        }
         let (optIn, noStorage) = (PA.Privacy.Mode.OptIn.Name, PA.Privacy.Mode.NoStorage.Name)
         let cases: [(name: String, option: Bool, mode: String, change: () -> Void, sent: Int)] = [
-            ("option turned off", true, optIn, { turnOption(false) }, 0),
-            ("option turned on", false, optIn, { turnOption(true) }, 2),
+            ("option turned off", true, optIn, { self.turnSendEventWhenOptout(false) }, 0),
+            ("option turned on", false, optIn, { self.turnSendEventWhenOptout(true) }, 2),
             ("no-storage mode left", false, optIn, {
                 /// the last event is one of the no-storage mode, which does not wait
                 self.setPrivacyMode(noStorage)
@@ -501,6 +502,45 @@ class SendPipelineTests: XCTestCase {
             XCTAssertEqual(StubURLProtocol.requests.count, 3 + test.sent, test.name)
             XCTAssertEqual(files(), [], test.name)
         }
+    }
+
+    func testOptionTurnedOffAfterAnOptoutThroughTheSDK() {
+        for step in ["pause", "backlog"] {
+            let failure = StubURLProtocol.Reply.status(503, [:])
+            StubURLProtocol.reset(step == "pause" ? [failure, failure, failure, .status(200, [:])] : [.status(200, [:])])
+            start(step == "pause" ? .Required : .Always, offlineSendInterval: step == "pause" ? 0 : 300, minPause: 0.5)
+            ["a", "b", "c"].forEach { track($0) }
+            if step == "backlog" {
+                push(.SendOfflineData)
+                waitUntil { sendStep.pendingCount == 2 }
+            } else {
+                waitUntil { StubURLProtocol.requests.count == 3 }
+                waitUntil { files().count == 3 }
+            }
+            setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+
+            let sent = StubURLProtocol.requests.count
+            turnSendEventWhenOptout(false)
+            /// at once, not when their turn comes
+            waitUntil(timeout: 0.2) { sendStep.pendingCount == 0 }
+            XCTAssertEqual(StubURLProtocol.requests.count, sent, step)
+            XCTAssertEqual(files(), [], step)
+        }
+    }
+
+    /// The usual order at launch. The visitor opted out through the SDK long ago, then accepted through PianoConsents
+    func testConfigurationSetBeforePianoConsentsDeletesNothing() throws {
+        start(.Always)
+        track("a")
+        setPrivacyMode(PA.Privacy.Mode.OptOut.Name)
+        start(.Required, sendEventWhenOptout: false)
+        XCTAssertEqual(files().count, 1)
+
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+        push(.SendOfflineData)
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
     }
 
     // MARK: Privacy modes that allow to store no visitor data
