@@ -193,7 +193,9 @@ public final class ConfigurationBuilder {
     /// Set an offline mode
     ///
     /// - Parameter offlineStorageMode: `always` stores events until `sendOfflineData` is called, `required` stores those that can't be delivered now,
-    /// `never` drops them after a few attempts at most
+    /// `never` drops them after a few attempts at most.
+    /// In the privacy modes `optout`, `no-consent` and `no-storage`, `required` only stores events while the device is offline.
+    /// Whatever the mode that stored them, their files are deleted as soon as the SDK starts to send them, even if that fails
     /// - Returns: updated Builder instance.
     public final func withOfflineStorageMode(_ offlineStorageMode: String) -> ConfigurationBuilder {
         if let mode = OfflineStorageMode.init(rawValue: offlineStorageMode) {

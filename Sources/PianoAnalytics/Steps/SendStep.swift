@@ -37,7 +37,8 @@ import Network
 /// The stored file of a request is deleted right before the request goes out, so that an app kill can't make it go out twice.
 /// The request is sent again, and stored until then, only when it surely never went out or when the server answered 307, 308, 408, 421, 429 or 5xx.
 /// A server may have processed the events before a 5xx: this is the only case that may duplicate them.
-/// The events of the `never` storage mode wait in memory only and are dropped after the last attempt.
+/// The events of the `never` storage mode, and those of the privacy modes that allow to store no visitor data, wait in memory only
+/// and are dropped after the last attempt.
 /// They do not wait for the end of a pause, as an app kill would lose them, unless the server asked to wait.
 final class SendStep: Step {
 
@@ -96,6 +97,8 @@ final class SendStep: Step {
         weak var task: URLSessionTask?
         /// Stored by an earlier call, or held back by a pause: goes after the new events, offlineSendInterval after the previous one
         var backlog: Bool
+        /// Held back until the end of a wait the server asked for
+        var waitedForServer = false
 
         init(key: String, model: BuiltModel, created: Date?, backlog: Bool, userAgent: String, encryptionMode: EncryptionMode) {
             self.key = key
@@ -509,9 +512,12 @@ final class SendStep: Step {
         setHostDate(date, .FailureDates, of: queue.host)
     }
 
-    private final func setRetryDate(_ date: Date?, of queue: HostQueue) {
+    /// - Parameter stored: also holds after the app is launched again
+    private final func setRetryDate(_ date: Date?, of queue: HostQueue, stored: Bool = true) {
         queue.retryDate = date
-        setHostDate(date, .RetryDates, of: queue.host)
+        if stored {
+            setHostDate(date, .RetryDates, of: queue.host)
+        }
     }
 
     private final func processAll() {
@@ -677,7 +683,7 @@ final class SendStep: Step {
                     queue.pending.append(request)
                     self.keepForLater(request)
                 }
-                self.pause(queue, retryAfter: retryAfter)
+                self.pause(queue, retryAfter: retryAfter, leavesNoTrace: request.model.leavesNoTrace)
             }
         case .offline:
             retry(request, in: queue, after: 0) {
@@ -749,8 +755,9 @@ final class SendStep: Step {
                 return true
             }
         }
-        /// the requests left were created after the previous failure: they have been waiting at least since this one
-        setFailureDate(queue.pending.isEmpty ? nil : now, of: queue)
+        /// the requests left were created after the previous failure: they have been waiting at least since this one.
+        /// Those kept in memory only are dropped long before they are outdated
+        setFailureDate(queue.pending.contains { !$0.model.memoryOnly } ? now : nil, of: queue)
     }
 
     /// Writes the request back under its original name, so it survives an app kill and keeps its place
@@ -771,14 +778,15 @@ final class SendStep: Step {
         }
     }
 
-    private final func pause(_ queue: HostQueue, retryAfter: TimeInterval?) {
+    /// - Parameter leavesNoTrace: the events that failed must leave nothing on the device
+    private final func pause(_ queue: HostQueue, retryAfter: TimeInterval?, leavesNoTrace: Bool = false) {
         /// jittered after the cap, so that clients told to wait longer do not all come back at the cap
         let asked = jittered(min(retryAfter ?? 0, policy.maxRetryAfter))
         if asked > 0 {
             /// the events that must not be stored wait only once: they would pile up in memory while the server keeps asking
-            queue.pending.filter { $0.model.memoryOnly && $0.backlog }.forEach { remove($0, from: queue) }
+            queue.pending.filter { $0.model.memoryOnly && $0.waitedForServer }.forEach { remove($0, from: queue) }
             /// also holds after the app is launched again, unlike the pause the SDK chose, which may be longer
-            setRetryDate(Date().addingTimeInterval(asked), of: queue)
+            setRetryDate(Date().addingTimeInterval(asked), of: queue, stored: !leavesNoTrace)
             wait(queue, for: asked)
         }
         /// an event that must not be stored may fail during a pause: it does not make it longer
@@ -800,7 +808,10 @@ final class SendStep: Step {
         runOnce(after: duration) {
             self.setRetryDate(nil, of: queue)
             /// unlike a pause, it held back every request
-            queue.pending.forEach { $0.backlog = true }
+            queue.pending.forEach {
+                $0.backlog = true
+                $0.waitedForServer = true
+            }
             self.processNext(queue)
         }
     }

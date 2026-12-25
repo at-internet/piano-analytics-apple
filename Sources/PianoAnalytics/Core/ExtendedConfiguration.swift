@@ -69,7 +69,8 @@ extension PA {
         /// An event is deleted when sending it fails again after this time. When the host accepted nothing at all since the failure,
         /// so are the other events waiting for it. They stay for up to about twice this time, so that the storage does not grow forever.
         /// `nil` keeps every event until it is delivered.
-        /// In `never` storage mode, an event is dropped after its last attempt instead.
+        /// In `never` storage mode, and in the privacy modes `optout`, `no-consent` and `no-storage`, an event is dropped
+        /// after its last attempt instead.
         public var undeliveredEventLifetime: TimeInterval? = 24 * 60 * 60
 
         /// Configure HTTP provider

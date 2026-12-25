@@ -179,6 +179,9 @@ public final class PianoAnalytics {
     /// After an opt-out through PianoConsents, they are deleted on the next event or `sendOfflineData` call, and not sent until then.
     /// PianoConsents must be initialized before these calls: until then, the SDK does not know the choice of the visitor.
     ///
+    /// In the `optout`, `no-consent` and `no-storage` modes, events that can't be delivered are not kept for later. Only those tracked
+    /// while the device is offline, or in `always` offline storage mode, are stored, until the SDK starts to send them.
+    ///
     /// Any call counts as a choice of the visitor. To send nothing until the visitor makes one, do not call it with `optout`,
     /// see `ConfigurationBuilder.withPrivacyDefaultMode`.
     ///

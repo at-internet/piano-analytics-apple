@@ -98,6 +98,13 @@ final class StorageStep: Step {
     private static let BodyField = "body"
     /// Only in files written back by SendStep, as a UTC date like those of file names
     private static let FailureDateField = "failed"
+    /// Only for the events of ModesWithoutStorage: they are sent long after the call that stored them, maybe in another mode
+    private static let PrivacyModeField = "privacy_mode"
+    /// These modes allow to store nothing, or only the choice of the visitor. As in 3.2, their events are stored
+    /// while the device is offline or in `always` storage mode, but no longer than until the SDK sends them, even without success
+    private static let ModesWithoutStorage: Set<String> = [
+        PA.Privacy.Mode.OptOut.Name, PA.Privacy.Mode.NoConsent.Name, PA.Privacy.Mode.NoStorage.Name
+    ]
 
     // MARK: Package methods
 
@@ -290,7 +297,8 @@ final class StorageStep: Step {
                 chunks: nil,
                 mustBeSaved: false,
                 encrypted: data != string,
-                failureDate: map[StorageStep.FailureDateField].flatMap { fileDateFormatter.date(from: $0) }
+                failureDate: map[StorageStep.FailureDateField].flatMap { fileDateFormatter.date(from: $0) },
+                leavesNoTrace: map[StorageStep.PrivacyModeField].map { StorageStep.ModesWithoutStorage.contains($0) } ?? false
             ))
         }
     }
@@ -355,15 +363,17 @@ final class StorageStep: Step {
         let conf = m.configuration
         let encryptionMode = EncryptionMode.init(rawValue: conf.get(ConfigurationKey.OfflineEncryptionMode)) ?? EncryptionMode.IfCompatible
         let storageMode = OfflineStorageMode.init(rawValue: conf.get(ConfigurationKey.OfflineStorageMode)) ?? OfflineStorageMode.Never
+        let privacyMode = m.contextProperties[PA.PropertyName.Visitor.PrivacyMode]?.value as? String
         var names: [String] = []
 
         if let builtModel = m.builtModel {
             if let chunks = builtModel.chunks {
                 names = chunks.compactMap { chunk in
-                    guard let jsonData = PianoAnalyticsUtils.toJSONData([
-                        StorageStep.UriField: builtModel.uri,
-                        StorageStep.BodyField: chunk
-                    ]) else {
+                    var fields = [StorageStep.UriField: builtModel.uri, StorageStep.BodyField: chunk]
+                    if let privacyMode = privacyMode, StorageStep.ModesWithoutStorage.contains(privacyMode) {
+                        fields[StorageStep.PrivacyModeField] = privacyMode
+                    }
+                    guard let jsonData = PianoAnalyticsUtils.toJSONData(fields) else {
                         return nil
                     }
                     return self.storeData(String(decoding: jsonData, as: UTF8.self), encryptionMode: encryptionMode)

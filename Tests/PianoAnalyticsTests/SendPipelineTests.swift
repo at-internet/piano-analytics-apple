@@ -470,7 +470,13 @@ class SendPipelineTests: XCTestCase {
         let cases: [(name: String, option: Bool, mode: String, change: () -> Void, sent: Int)] = [
             ("option turned off", true, optIn, { turnOption(false) }, 0),
             ("option turned on", false, optIn, { turnOption(true) }, 2),
-            ("no-storage mode left", false, noStorage, { self.setPrivacyMode(optIn) }, 0),
+            ("no-storage mode left", false, optIn, {
+                /// the last event is one of the no-storage mode, which does not wait
+                self.setPrivacyMode(noStorage)
+                self.track("c")
+                self.waitUntil { self.sendStep.pendingCount == 2 && StubURLProtocol.requests.count == 4 }
+                self.setPrivacyMode(optIn)
+            }, 1),
             ("no-storage mode chosen", false, optIn, { self.setPrivacyMode(noStorage) }, 2),
             ("custom mode created", false, optIn, {
                 let model = Model()
@@ -494,6 +500,90 @@ class SendPipelineTests: XCTestCase {
             waitUntil { sendStep.pendingCount == 0 }
             XCTAssertEqual(StubURLProtocol.requests.count, 3 + test.sent, test.name)
             XCTAssertEqual(files(), [], test.name)
+        }
+    }
+
+    // MARK: Privacy modes that allow to store no visitor data
+
+    private let modesWithoutStorage = [PA.Privacy.Mode.OptOut.Name, PA.Privacy.Mode.NoConsent.Name, PA.Privacy.Mode.NoStorage.Name]
+
+    /// As in 3.2
+    func testFailedEventsOfModesWithoutStorageLeaveNothingOnTheDevice() {
+        let failures: [StubURLProtocol.Reply] = [.status(503, [:]), .failure(.cannotConnectToHost), .failure(.notConnectedToInternet)]
+        for mode in modesWithoutStorage + [PA.Privacy.Mode.OptIn.Name, PA.Privacy.Mode.Exempt.Name] {
+            let isKept = !modesWithoutStorage.contains(mode)
+            for failure in failures {
+                let message = "\(mode) \(failure)"
+                StubURLProtocol.reset([failure])
+                start(.Required)
+                setPrivacyMode(mode)
+                /// one the exempt mode allows
+                track("page.display")
+                track("page.display")
+                if isKept {
+                    waitUntil { StubURLProtocol.requests.count == 3 && files().count == 2 }
+                } else {
+                    /// three attempts, then one while the host fails
+                    waitUntil { sendStep.pendingCount == 0 }
+                    XCTAssertEqual(StubURLProtocol.requests.count, 4, message)
+                    XCTAssertEqual(files(), [], message)
+                    SendKeys.allCases.forEach { XCTAssertNil(userDefaults.object(forKey: $0.rawValue), "\(message) \($0)") }
+                }
+                push(.DeleteOfflineData)
+                waitUntil { sendStep.pendingCount == 0 }
+            }
+        }
+    }
+
+    /// They wait in memory, and the app forgets the date when it is closed
+    func testRetryAfterOfModesWithoutStorageLeavesNothingOnTheDevice() {
+        for mode in modesWithoutStorage + [PA.Privacy.Mode.OptIn.Name] {
+            let isKept = !modesWithoutStorage.contains(mode)
+            StubURLProtocol.reset([.status(503, ["Retry-After": "60"])])
+            start(.Required)
+            setPrivacyMode(mode)
+            track("a")
+            track("b")
+            waitUntil { StubURLProtocol.requests.count == 1 && StubURLProtocol.isIdle }
+            Thread.sleep(forTimeInterval: 0.2)
+            XCTAssertEqual(StubURLProtocol.requests.count, 1, mode)
+            XCTAssertEqual(sendStep.pendingCount, 2, mode)
+            XCTAssertEqual(files().count, isKept ? 2 : 0, mode)
+            XCTAssertEqual(userDefaults.object(forKey: SendKeys.FailureDates.rawValue) != nil, isKept, mode)
+            XCTAssertEqual(userDefaults.object(forKey: SendKeys.RetryDates.rawValue) != nil, isKept, mode)
+            push(.DeleteOfflineData)
+            waitUntil { sendStep.pendingCount == 0 }
+        }
+        userDefaults.removeObject(forKey: SendKeys.RetryDates.rawValue)
+    }
+
+    /// Their mode counts, not the one of the visitor when they are sent, and it is still known after a launch
+    func testStoredEventsOfModesWithoutStorageAreDeletedOnceTheSDKSendsThem() {
+        for mode in modesWithoutStorage {
+            for storageMode in [OfflineStorageMode.Required, .Always] {
+                for status in [503, 200] {
+                    let message = "\(mode) \(storageMode) \(status)"
+                    StubURLProtocol.reset([.status(status, [:])])
+                    connectionType = .Offline
+                    start(storageMode)
+                    setPrivacyMode(mode)
+                    track("a")
+                    track("b")
+                    XCTAssertEqual(files().count, 2, message)
+                    connectionType = .Wifi
+
+                    storage = StorageStep(directory: directory)
+                    start(storageMode)
+                    setPrivacyMode(PA.Privacy.Mode.OptIn.Name)
+                    push(.SendOfflineData)
+                    /// "a" gets three attempts, "b" one
+                    waitUntil { StubURLProtocol.requests.count == (status == 503 ? 4 : 2) }
+                    waitUntil { sendStep.pendingCount == 0 }
+                    XCTAssertEqual(files(), [], message)
+                    let first = StubURLProtocol.requests.first?.body ?? ""
+                    XCTAssertTrue(first.contains("\"\(mode)\""), message)
+                }
+            }
         }
     }
 

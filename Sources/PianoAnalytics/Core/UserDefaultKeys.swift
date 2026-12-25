@@ -65,7 +65,7 @@ enum UserKeys: String, CaseIterable {
     case UserGenerationTimestamp = "PAUserGenerationTimestamp"
 }
 
-/// Delivery state of stored events, without visitor data: like the stored events, it does not depend on the privacy mode
+/// Delivery state of stored events, without visitor data. Not written for the events of privacy modes that allow to store no visitor data
 enum SendKeys: String, CaseIterable {
     /// By host, a failure since its last delivery
     case FailureDates = "PASendFailureDates"

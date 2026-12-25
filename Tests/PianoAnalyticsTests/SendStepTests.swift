@@ -2644,6 +2644,20 @@ class SendStepTests: XCTestCase {
         XCTAssertEqual(sentFiles(), ["a", "a", "stored", "d"])
     }
 
+    /// Events of a privacy mode that allows to store no visitor data, stored while the device was offline
+    func testStoredMemoryOnlyRequestsAlsoWaitForTheServerOnce() {
+        var policy = self.policy
+        policy.maxRetryDelay = 0.1
+        policy.maxRetryAfter = 0.3
+        policy.jitter = 1...1
+        StubURLProtocol.reset([.status(503, ["Retry-After": "1"]), .status(200, [:])])
+        let step = makeStep(policy: policy)
+        send(step, makeModel(["a", "b", "c"], memoryOnly: true))
+        waitUntil { step.pendingCount == 0 }
+        /// the one that failed goes last
+        XCTAssertEqual(sentFiles(), ["a", "b", "c", "a"])
+    }
+
     func testMemoryOnlyRequestsGetAllTheirAttemptsAgainOnceTheHostRejectsOne() {
         var policy = self.policy
         policy.minPause = 5

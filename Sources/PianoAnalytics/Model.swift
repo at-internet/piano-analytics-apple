@@ -78,16 +78,21 @@ public final class BuiltModel {
     final let encrypted: Bool
     /// First time SendStep gave up sending the stored request for now
     final let failureDate: Date?
-    /// Built in `never` storage mode: the events may be kept in memory only once they are handed over to SendStep
-    final var memoryOnly = false
+    /// Recorded in a privacy mode that allows to store no visitor data: once SendStep has the events, nothing about them stays on the device
+    final let leavesNoTrace: Bool
+    /// As above, or built in `never` storage mode: the events may be kept in memory only once they are handed over to SendStep
+    final var memoryOnly: Bool
 
-    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false, failureDate: Date? = nil) {
+    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false, failureDate: Date? = nil,
+         leavesNoTrace: Bool = false) {
         self.uri = uri
         self.body = body
         self.chunks = chunks
         self.mustBeSaved = mustBeSaved
         self.encrypted = encrypted
         self.failureDate = failureDate
+        self.leavesNoTrace = leavesNoTrace
+        self.memoryOnly = leavesNoTrace
     }
 }
 
