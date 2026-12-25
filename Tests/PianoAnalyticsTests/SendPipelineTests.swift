@@ -104,11 +104,13 @@ class SendPipelineTests: XCTestCase {
     /// The part of the steps of PianoAnalytics that events go through
     /// - Parameter configurationFile: the configuration comes from the file of the app, which makes no call to set it
     private func start(_ mode: OfflineStorageMode, sendEventWhenOptout: Bool = true, privacyDefaultMode: String = PA.Privacy.Mode.OptIn.Name,
-                       offlineSendInterval: Int = 0, minPause: TimeInterval = 5, configurationFile: Bool = false) {
+                       offlineSendInterval: Int = 0, retryDelay: TimeInterval = 0.01, minPause: TimeInterval = 5,
+                       httpProvider: CustomHTTPProvider? = nil, configurationFile: Bool = false) {
         var ec = PA.ExtendedConfiguration()
+        ec.httpProvider = httpProvider
         ec.configureURLSession = { $0.protocolClasses = [StubURLProtocol.self] }
         var policy = SendStep.Policy()
-        policy.retryDelay = 0.01
+        policy.retryDelay = retryDelay
         policy.minPause = minPause
         sendStep = SendStep(ec: ec, policy: policy, userDefaults: userDefaults, storage: storage, networkCheck: { false })
         let configuration = ConfigurationStep(configFileLocation: nil)
@@ -541,6 +543,46 @@ class SendPipelineTests: XCTestCase {
         push(.SendOfflineData)
         waitUntil { sendStep.pendingCount == 0 }
         XCTAssertEqual(StubURLProtocol.requests.count, 1)
+    }
+
+    func testOptoutThroughPianoConsentsBetweenTwoAttempts() throws {
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+        StubURLProtocol.reset([.status(503, [:]), .status(200, [:])])
+        start(.Required, sendEventWhenOptout: false, retryDelay: 0.3)
+        track("a")
+        waitUntil { StubURLProtocol.requests.count == 1 }
+        waitUntil { files().count == 1 }
+
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_OUT, products: .PA)
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+        XCTAssertEqual(files(), [])
+    }
+
+    func testOptoutThroughPianoConsentsWhileTheHTTPProviderAnswers() throws {
+        final class Provider: CustomHTTPProvider {
+            let asked = DispatchSemaphore(value: 0)
+            let answer = DispatchSemaphore(value: 0)
+            var headers: [String: String] {
+                asked.signal()
+                answer.wait()
+                return [:]
+            }
+            let query: [String: String] = [:]
+        }
+        PianoConsents.initialize(configuration: .init(requireConsents: true), storage: MemoryConsentsStorage())
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_IN, products: .PA)
+        let provider = Provider()
+        start(.Required, sendEventWhenOptout: false, httpProvider: provider)
+        track("a")
+        XCTAssertEqual(provider.asked.wait(timeout: .now() + 5), .success)
+
+        try PianoConsents.shared.set(purpose: .AUDIENCE_MEASUREMENT, mode: .OPT_OUT, products: .PA)
+        provider.answer.signal()
+        waitUntil { sendStep.pendingCount == 0 }
+        XCTAssertEqual(StubURLProtocol.requests.count, 0)
+        XCTAssertEqual(files(), [])
     }
 
     // MARK: Privacy modes that allow to store no visitor data
