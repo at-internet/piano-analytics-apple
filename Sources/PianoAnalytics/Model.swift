@@ -49,6 +49,12 @@ public final class Model {
     final var user: User?
     final var userModel: UserModel?
     final var storageDaysRemaining: Int?
+    /// Keys in `storage` of the events of this call, unlike those stored earlier
+    final var newStorageKeys = Set<String>()
+    /// The visitor opted out and events must not be sent any more: those recorded before are deleted
+    final var deletesOfflineData = false
+    /// An opt-out made later through PianoConsents forbids to send the events that are still waiting then
+    final var stopsAfterOptout = false
 
     init() {
 
@@ -68,11 +74,25 @@ public final class BuiltModel {
     public final let chunks: [String]?
     final let mustBeSaved: Bool
 
-    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool) {
+    /// The file was encrypted: never write it back unencrypted
+    final let encrypted: Bool
+    /// First time SendStep gave up sending the stored request for now
+    final let failureDate: Date?
+    /// Recorded in a privacy mode that allows to store no visitor data: once SendStep has the events, nothing about them stays on the device
+    final let leavesNoTrace: Bool
+    /// As above, or built in `never` storage mode: the events may be kept in memory only once they are handed over to SendStep
+    final var memoryOnly: Bool
+
+    init(uri: String?, body: String?, chunks: [String]?, mustBeSaved: Bool, encrypted: Bool = false, failureDate: Date? = nil,
+         leavesNoTrace: Bool = false) {
         self.uri = uri
         self.body = body
         self.chunks = chunks
         self.mustBeSaved = mustBeSaved
+        self.encrypted = encrypted
+        self.failureDate = failureDate
+        self.leavesNoTrace = leavesNoTrace
+        self.memoryOnly = leavesNoTrace
     }
 }
 

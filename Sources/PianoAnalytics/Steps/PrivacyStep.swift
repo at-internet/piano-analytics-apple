@@ -48,8 +48,9 @@ final class PrivacyStep: Step {
     private final var inNoConsentMode: Bool = false
     private final var inNoStorageMode: Bool = false
     private final let configurationStep: ConfigurationStep
+    private final let userDefaults: UserDefaults
 
-    init(_ cs: ConfigurationStep) {
+    init(_ cs: ConfigurationStep, userDefaults: UserDefaults = .standard) {
         let oldStorageKeyWithNew: [ATPrivacyKeys: PrivacyKeys] = [
             ATPrivacyKeys.PrivacyMode: PrivacyKeys.PrivacyMode,
             ATPrivacyKeys.PrivacyModeExpirationTimestamp: PrivacyKeys.PrivacyModeExpirationTimestamp,
@@ -57,30 +58,31 @@ final class PrivacyStep: Step {
             ATPrivacyKeys.PrivacyVisitorId: PrivacyKeys.PrivacyVisitorId
         ]
         for (oldStorageKey, newStorageKey) in oldStorageKeyWithNew {
-            if (UserDefaults.standard.value(forKey: newStorageKey.rawValue) == nil) {
-                if let oldValue = UserDefaults.standard.value(forKey: oldStorageKey.rawValue) {
-                    UserDefaults.standard.set(oldValue, forKey: newStorageKey.rawValue)
-                    UserDefaults.standard.removeObject(forKey: oldStorageKey.rawValue)
+            if (userDefaults.value(forKey: newStorageKey.rawValue) == nil) {
+                if let oldValue = userDefaults.value(forKey: oldStorageKey.rawValue) {
+                    userDefaults.set(oldValue, forKey: newStorageKey.rawValue)
+                    userDefaults.removeObject(forKey: oldStorageKey.rawValue)
                 }
             }
         }
         
-        if let mode = UserDefaults.standard.string(forKey: PrivacyKeys.PrivacyMode.rawValue) {
+        if let mode = userDefaults.string(forKey: PrivacyKeys.PrivacyMode.rawValue) {
             switch mode {
             case "optIn":
-                UserDefaults.standard.set(PA.Privacy.Mode.OptIn.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+                userDefaults.set(PA.Privacy.Mode.OptIn.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
             case "optOut":
-                UserDefaults.standard.set(PA.Privacy.Mode.OptOut.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+                userDefaults.set(PA.Privacy.Mode.OptOut.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
             case "noConsent":
-                UserDefaults.standard.set(PA.Privacy.Mode.NoConsent.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
+                userDefaults.set(PA.Privacy.Mode.NoConsent.Name, forKey: PrivacyKeys.PrivacyMode.rawValue)
             case "none":
-                UserDefaults.standard.set(cs.getConfigurationValue(key: .PrivacyDefaultMode), forKey: PrivacyKeys.PrivacyMode.rawValue)
+                userDefaults.set(cs.getConfigurationValue(key: .PrivacyDefaultMode), forKey: PrivacyKeys.PrivacyMode.rawValue)
             default:
                 break
             }
         }
 
         self.configurationStep = cs
+        self.userDefaults = userDefaults
     }
 
     // MARK: Constants
@@ -88,14 +90,14 @@ final class PrivacyStep: Step {
     private static let VisitorPrivacyConsentProperty = PA.PropertyName.Visitor.PrivacyConsent
     private static let VisitorPrivacyModeProperty = PA.PropertyName.Visitor.PrivacyMode
     private static let PagePropertiesFormat = "page_%@"
+    /// Where PianoConsents stores the choices of the visitor, unless the app gives it another storage
+    private static let StoredConsentsKey = "io.piano.consents.consents"
 
     // MARK: Package methods
 
     final func storeData(_ storageKey: String, pairs: (String, Any?)...) {
         let visitorMode = getVisitorMode()
         if getVisitorModeAuthorizedStorageKey(visitorMode).contains(storageKey) {
-            let userDefaults = UserDefaults.standard
-
             pairs.forEach { (p) in
                 if let o = p.1 {
                     userDefaults.set(o, forKey: p.0)
@@ -108,8 +110,6 @@ final class PrivacyStep: Step {
     }
     
     final func forcedStoreData(pairs: (String, Any?)...) {
-        let userDefaults = UserDefaults.standard
-        
         pairs.forEach { (p) in
             if let o = p.1 {
                 userDefaults.set(o, forKey: p.0)
@@ -182,11 +182,11 @@ final class PrivacyStep: Step {
     }
 
     private final func getPrivacyVisitorConsent() -> Bool {
-        return UserDefaults.standard.bool(forKey: PrivacyKeys.PrivacyVisitorConsent.rawValue)
+        return userDefaults.bool(forKey: PrivacyKeys.PrivacyVisitorConsent.rawValue)
     }
 
     private final func getPrivacyVisitorModeRemainingDuration() -> Int {
-        let expiration = Int64(UserDefaults.standard.integer(forKey: PrivacyKeys.PrivacyModeExpirationTimestamp.rawValue))
+        let expiration = Int64(userDefaults.integer(forKey: PrivacyKeys.PrivacyModeExpirationTimestamp.rawValue))
         guard expiration > 0 else {
             return 0
         }
@@ -195,7 +195,7 @@ final class PrivacyStep: Step {
     }
 
     private final func getPrivacyVisitorId() -> String? {
-        return UserDefaults.standard.string(forKey: PrivacyKeys.PrivacyVisitorId.rawValue)
+        return userDefaults.string(forKey: PrivacyKeys.PrivacyVisitorId.rawValue)
     }
 
     private final func getVisitorMode() -> String {
@@ -206,7 +206,6 @@ final class PrivacyStep: Step {
             return PA.Privacy.Mode.NoStorage.Name
         }
 
-        let userDefaults = UserDefaults.standard
         let storageLifetimePrivacy = configurationStep.getConfigurationValue(key: ConfigurationKey.StorageLifetimePrivacy).toInt()
 
         if let privacyModeExpirationTs = userDefaults.object(forKey: PrivacyKeys.PrivacyModeExpirationTimestamp.rawValue) as? Int64 {
@@ -219,12 +218,45 @@ final class PrivacyStep: Step {
             }
         }
         
-        return getConsentsMode()
-            ?? userDefaults.string(forKey: PrivacyKeys.PrivacyMode.rawValue)
+        return getChosenVisitorMode()
             ?? configurationStep.getConfigurationValue(key: ConfigurationKey.PrivacyDefaultMode)
     }
-    
-    private final func getConsentsMode() -> String? {
+
+    /// nil when no choice was made, or when it can't be read yet, e.g. before the first unlock.
+    /// Before the app initializes PianoConsents, it may be an outdated choice made without it
+    private final func getChosenVisitorMode() -> String? {
+        return PrivacyStep.consentsMode() ?? userDefaults.string(forKey: PrivacyKeys.PrivacyMode.rawValue)
+    }
+
+    private final func isSendingForbidden(_ visitorMode: String) -> Bool {
+        return visitorMode == PA.Privacy.Mode.OptOut.Name
+            && !configurationStep.getConfigurationValue(key: ConfigurationKey.SendEventWhenOptout).toBool()
+    }
+
+    /// The mode comes from PianoConsents, if the app uses it, and events must not be sent after an opt-out
+    private final func mustStopAfterOptout() -> Bool {
+        return !inNoConsentMode && !inNoStorageMode && isSendingForbidden(PA.Privacy.Mode.OptOut.Name)
+    }
+
+    /// The visitor opted out and events must not be sent any more, so the unsent ones are deleted.
+    /// Opting out by default does not count: the visitor may have accepted that they were recorded
+    private final func mustDeleteUnsentEvents() -> Bool {
+        return isSendingForbidden(getVisitorMode()) && getChosenVisitorMode() == PA.Privacy.Mode.OptOut.Name
+    }
+
+    /// As above, for an opt-out that may have been made long ago. The app may initialize PianoConsents at any time:
+    /// a mode read before that and a check made after it would delete the events of a visitor who accepted, so the check comes first
+    private final func mustDeleteUnsentEventsAfterEarlierOptout() -> Bool {
+        return !mayVisitorModeBeOutdated() && mustDeleteUnsentEvents()
+    }
+
+    /// The visitor made a choice through PianoConsents, which the app has not initialized yet since its launch
+    private final func mayVisitorModeBeOutdated() -> Bool {
+        return !PianoConsents.shared.configuration.requireConsents && userDefaults.object(forKey: PrivacyStep.StoredConsentsKey) != nil
+    }
+
+    /// The choice made through PianoConsents, nil when the app does not use it or has not initialized it yet. May be called on any thread
+    static func consentsMode() -> String? {
         if PianoConsents.shared.configuration.requireConsents,
            let purpose = PianoConsents.shared.purposesByProduct.first(where: { $0.key == .PA })?.value,
            let consent = PianoConsents.shared.consents.first(where: { $0.key == purpose })?.value {
@@ -357,7 +389,6 @@ final class PrivacyStep: Step {
             return
         }
 
-        let userDefaults = UserDefaults.standard
         storageKeys.forEach { storageKey in
             PrivacyStep.storageKeysByFeature[storageKey]?.forEach { key in
                 userDefaults.removeObject(forKey: key)
@@ -400,7 +431,16 @@ final class PrivacyStep: Step {
         return getVisitorMode()
     }
 
+    func processSetConfig(m: inout Model) {
+        m.stopsAfterOptout = mustStopAfterOptout()
+        /// sendEventWhenOptout may have been turned off for a visitor who opted out before
+        m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
+    }
+
     func processUpdatePrivacyContext(m: inout Model) {
+        defer {
+            m.stopsAfterOptout = mustStopAfterOptout()
+        }
         guard let privacyModel = m.privacyModel else {
             return
         }
@@ -425,6 +465,7 @@ final class PrivacyStep: Step {
                       (PrivacyKeys.PrivacyModeExpirationTimestamp.rawValue, Int64(Date().timeIntervalSince1970 * 1000) + Int64( storageLifetimePrivacy) * Int64(PA.Time.DayInMs)),
                       (PrivacyKeys.PrivacyVisitorConsent.rawValue, modes[visitorMode]?.visitorConsent ?? false),
                                 (PrivacyKeys.PrivacyVisitorId.rawValue, privacyModel.customVisitorId))
+            m.deletesOfflineData = mustDeleteUnsentEvents()
         case .EventNames:
             if let authorizedEventNames = privacyModel.authorizedEventNames {
                 if modes[visitorMode]?.events.allowed == nil {
@@ -502,6 +543,15 @@ final class PrivacyStep: Step {
         m.privacyModel = pm
     }
 
+    func processSendOfflineData(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
+        guard !isSendingForbidden(getVisitorMode()) else {
+            m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
+            return false
+        }
+        m.stopsAfterOptout = mustStopAfterOptout()
+        return true
+    }
+
     func processSendEvents(m: inout Model, p: PianoAnalyticsWorkProtocol?) -> Bool {
         /// REQUIREMENTS
         let conf = m.configuration
@@ -535,7 +585,9 @@ final class PrivacyStep: Step {
         
         let events = m.events.map {$0.toEventMap(context: contextProperties)}
 
-        if privacyVisitorMode == PA.Privacy.Mode.OptOut.Name && !conf.get(ConfigurationKey.SendEventWhenOptout).toBool() {
+        guard !isSendingForbidden(privacyVisitorMode) else {
+            /// the visitor may have opted out through PianoConsents, which does not tell the SDK
+            m.deletesOfflineData = mustDeleteUnsentEventsAfterEarlierOptout()
             return false
         }
 
@@ -568,6 +620,7 @@ final class PrivacyStep: Step {
 
         m.contextProperties = contextProperties
         m.events = resultEvents
+        m.stopsAfterOptout = mustStopAfterOptout()
         return true
     }
 }

@@ -30,9 +30,11 @@ final class BuildStep: Step {
     // MARK: Constructors
 
     private final let jsonWritingOptions: JSONSerialization.WritingOptions
+    private final let connectionType: () -> ConnectionType
 
-    init(_ jsonWritingOptions: JSONSerialization.WritingOptions = []) {
+    init(_ jsonWritingOptions: JSONSerialization.WritingOptions = [], connectionType: @escaping () -> ConnectionType = { PianoAnalyticsUtils.connectionType }) {
         self.jsonWritingOptions = jsonWritingOptions
+        self.connectionType = connectionType
     }
 
     // MARK: Constants
@@ -52,7 +54,7 @@ final class BuildStep: Step {
         let offlineStorageMode = OfflineStorageMode.init(rawValue: conf.get(ConfigurationKey.OfflineStorageMode)) ?? OfflineStorageMode.Never
         var mustBeSaved = false
         if offlineStorageMode == OfflineStorageMode.Always ||
-            (offlineStorageMode == OfflineStorageMode.Required && PianoAnalyticsUtils.connectionType == ConnectionType.Offline) {
+            (offlineStorageMode == OfflineStorageMode.Required && connectionType() == ConnectionType.Offline) {
 
             contextProperties[InternalContextPropertiesStep.ConnectionTypeProperty] = ContextProperty(value: ConnectionType.Offline.rawValue)
             mustBeSaved = true

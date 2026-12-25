@@ -192,7 +192,10 @@ public final class ConfigurationBuilder {
 
     /// Set an offline mode
     ///
-    /// - Parameter offlineStorageMode: an offline mode
+    /// - Parameter offlineStorageMode: `always` stores events until `sendOfflineData` is called, `required` stores those that can't be delivered now,
+    /// `never` drops them after a few attempts at most.
+    /// In the privacy modes `optout`, `no-consent` and `no-storage`, `required` only stores events while the device is offline.
+    /// Whatever the mode that stored them, their files are deleted as soon as the SDK starts to send them, even if that fails
     /// - Returns: updated Builder instance.
     public final func withOfflineStorageMode(_ offlineStorageMode: String) -> ConfigurationBuilder {
         if let mode = OfflineStorageMode.init(rawValue: offlineStorageMode) {
@@ -254,10 +257,14 @@ public final class ConfigurationBuilder {
 
     /// Set a new encryption mode
     ///
+    /// `ifCompatible` encrypts stored events when the keychain gives a key, and stores them in plain text otherwise. `none` never encrypts them.
+    /// With `force` and no key, e.g. before the first unlock of the device, events are neither stored nor sent, even online:
+    /// the SDK sends an event from its stored file.
+    ///
     /// - Parameter offlineEncryptionMode: an encryption mode for at-rest data
     /// - Returns: updated Builder instance.
     public final func withOfflineEncryptionMode(_ offlineEncryptionMode: String) -> ConfigurationBuilder {
-        if let mode = VisitorStorageMode.init(rawValue: offlineEncryptionMode) {
+        if let mode = EncryptionMode.init(rawValue: offlineEncryptionMode) {
             return self.set(ConfigurationKey.OfflineEncryptionMode, value: mode.rawValue)
         }
         return self.set(ConfigurationKey.OfflineEncryptionMode, value: EncryptionMode.IfCompatible.rawValue)
@@ -272,6 +279,13 @@ public final class ConfigurationBuilder {
     }
 
     /// Allow hit sending when user is opt-out
+    ///
+    /// When it is off, the events of a visitor who opted out are not sent, and those recorded before but not sent yet are deleted:
+    /// at once after `privacySetMode`, or on the next event or `sendOfflineData` call after an opt-out through PianoConsents
+    /// and when it is turned off for a visitor who opted out before. Until that call, they are not sent either, except the one that is being sent.
+    /// When opting out is only the default mode, events are not sent either, but those recorded before are kept, see `withPrivacyDefaultMode`.
+    /// An app that uses PianoConsents must initialize it before the first event and the first `sendOfflineData` call after each launch:
+    /// until then, the SDK does not know the choice of the visitor and may send the events of one who opted out.
     ///
     /// - Parameter sendEventWhenOptout: allow hit sending
     /// - Returns: updated Builder instance.
@@ -298,6 +312,12 @@ public final class ConfigurationBuilder {
     
     /// Set a new privacy default mode
     ///
+    /// It applies until the visitor makes a choice. With `optout`, and `enableSendEventWhenOptout` off, nothing is sent until then:
+    /// events tracked meanwhile are dropped, even if the visitor accepts later, but those recorded before are kept.
+    ///
+    /// It has no effect when PianoConsents requires consents: until the visitor makes a choice, events are sent in `no-consent` mode.
+    /// To drop them instead, call `privacyExcludeEvents(["*"], privacyModes: ["no-consent"])` before the first event after each launch.
+    ///
     /// - Parameter privacyDefaultMode: name of the privacy mode to set by default
     /// - Returns: updated Builder instance.
     public final func withPrivacyDefaultMode(_ privacyDefaultMode: String) -> ConfigurationBuilder {
@@ -306,7 +326,11 @@ public final class ConfigurationBuilder {
     
     /// Set a new offline send interval
     ///
-    /// - Parameter offlineSendInterval: minimum interval to wait for when sending offline events, in milliseconds
+    /// It spreads out the events stored earlier and those held back by a pause after failures.
+    /// New events do not wait for it: they are sent first, one after the other.
+    /// Only while a stored event is being retried do they wait for its next attempt, which comes after this interval at the earliest.
+    ///
+    /// - Parameter offlineSendInterval: minimum time between two requests with such events to the same host, in milliseconds
     /// - Returns: updated Builder instance.
     public final func withOfflineSendInterval(_ offlineSendInterval: Int) -> ConfigurationBuilder {
         return self.set(ConfigurationKey.OfflineSendInterval, value: offlineSendInterval)

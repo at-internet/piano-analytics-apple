@@ -38,7 +38,7 @@ final class WorkingQueue {
         return _queue
     }()
 
-    private final let steps: [Step]
+    final let steps: [Step]
     private final let processingMap: [ProcessingType: ([Step], inout Model, PianoAnalyticsWorkProtocol?) -> Void] = [
         ProcessingType.SetConfig: { (steps: [Step], m: inout Model, _: PianoAnalyticsWorkProtocol?) in
             for s in steps {
@@ -48,9 +48,10 @@ final class WorkingQueue {
         ProcessingType.SendEvents: { (steps: [Step], m: inout Model, p: PianoAnalyticsWorkProtocol?) in
             for s in steps {
                 guard s.processSendEvents(m: &m, p: p) else {
-                    return
+                    break
                 }
             }
+            WorkingQueue.deleteOfflineDataAfterOptout(steps, &m)
         },
         ProcessingType.UpdateContext: { (steps: [Step], m: inout Model, _: PianoAnalyticsWorkProtocol?) in
             for s in steps {
@@ -61,13 +62,15 @@ final class WorkingQueue {
             for s in steps {
                 s.processUpdatePrivacyContext(m: &m)
             }
+            WorkingQueue.deleteOfflineDataAfterOptout(steps, &m)
         },
         ProcessingType.SendOfflineData: { (steps: [Step], m: inout Model, p: PianoAnalyticsWorkProtocol?) in
             for s in steps {
                 guard s.processSendOfflineData(m: &m, p: p) else {
-                    return
+                    break
                 }
             }
+            WorkingQueue.deleteOfflineDataAfterOptout(steps, &m)
         },
         ProcessingType.DeleteOfflineData: { (steps: [Step], m: inout Model, _: PianoAnalyticsWorkProtocol?) in
             for s in steps {
@@ -76,10 +79,15 @@ final class WorkingQueue {
         }
     ]
 
-    init(_ extendedConfiguration: PA.ExtendedConfiguration) {
+    init(steps: [Step]) {
+        self.steps = steps
+    }
+
+    convenience init(_ extendedConfiguration: PA.ExtendedConfiguration) {
         let cs = ConfigurationStep.shared(extendedConfiguration.configFileLocation)
         let ps = PrivacyStep(cs)
-        self.steps = [
+        let sendStep = SendStep.shared(extendedConfiguration)
+        self.init(steps: [
             cs,
             VisitorIDStep.shared(ps),
             CrashHandlingStep.shared(ps),
@@ -91,9 +99,18 @@ final class WorkingQueue {
             ps,
             BuildStep(extendedConfiguration.jsonWritingOptions),
             StorageStep.shared,
-            OnBeforeSendCallStep.shared,
-            SendStep.shared(extendedConfiguration)
-        ]
+            OnBeforeSendCallStep(sendStep),
+            sendStep
+        ])
+    }
+
+    private static func deleteOfflineDataAfterOptout(_ steps: [Step], _ m: inout Model) {
+        guard m.deletesOfflineData else {
+            return
+        }
+        for s in steps {
+            s.processDeleteOfflineData(m: &m)
+        }
     }
 
     final func getModelAsync(_ completionHandler: ((_ m: Model) -> Void)?) {

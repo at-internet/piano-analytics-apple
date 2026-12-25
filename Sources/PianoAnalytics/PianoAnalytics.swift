@@ -34,10 +34,15 @@ public protocol PianoAnalyticsWorkProtocol {
     /// - Returns: boolean indicates if process have to continue
     func onBeforeBuild(model: inout Model) -> Bool
 
-    /// Called when raw data is available and customer want to override it before building
+    /// Called when built data is about to be handed over for sending
+    ///
+    /// Stored data includes the events of this call. Data handed over by an earlier call is not included:
+    /// it is sent whatever this method returns. Data not delivered before the app was launched again is included once more.
+    /// Data that is not handed over stays stored and comes with the next call. An app that sends it by itself
+    /// must delete its files, or it would be sent twice: data whose file was deleted is not sent, whatever this method returns.
     ///
     /// - Parameter built: built data
-    /// - Parameter stored: stored data
+    /// - Parameter stored: stored data, by file URL
     /// - Returns: boolean indicates if process have to continue
     func onBeforeSend(built: BuiltModel?, stored: [String: BuiltModel]?) -> Bool
 }
@@ -47,7 +52,7 @@ public final class PianoAnalytics {
     // MARK: PUBLIC SECTION
     
     /// SDK version
-    public static let sdkVersion = "3.2.2"
+    public static let sdkVersion = "3.3.0"
 
     /// Send event
     ///
@@ -169,6 +174,16 @@ public final class PianoAnalytics {
     // MARK: Privacy
 
     /// Update privacy mode
+    ///
+    /// When the visitor opts out and `sendEventWhenOptout` is off, the events that are not sent yet are deleted.
+    /// After an opt-out through PianoConsents, they are deleted on the next event or `sendOfflineData` call, and not sent until then.
+    /// PianoConsents must be initialized before these calls: until then, the SDK does not know the choice of the visitor.
+    ///
+    /// In the `optout`, `no-consent` and `no-storage` modes, events that can't be delivered are not kept for later. Only those tracked
+    /// while the device is offline, or in `always` offline storage mode, are stored, until the SDK starts to send them.
+    ///
+    /// Any call counts as a choice of the visitor. To send nothing until the visitor makes one, do not call it with `optout`,
+    /// see `ConfigurationBuilder.withPrivacyDefaultMode`.
     ///
     /// - Parameter mode: a privacy visitor mode
     public final func privacySetMode(_ mode: String) {
@@ -366,6 +381,11 @@ public final class PianoAnalytics {
 
     /// Send offline data stored on device
     ///
+    /// When the visitor opted out and `sendEventWhenOptout` is off, it is deleted instead.
+    /// When opting out is only the default mode, it is neither sent nor deleted.
+    /// An app that uses PianoConsents must initialize it before this call: until then, the SDK does not know the choice of the visitor.
+    /// The data is sent after this call returns. When sending to a host failed shortly before, its data waits for the end of a pause.
+    ///
     /// - Parameter config: custom config used only for this action
     /// - Parameter p: protocol to leave customer handling
     public final func sendOfflineData(config: Configuration? = nil, p: PianoAnalyticsWorkProtocol? = nil) {
@@ -382,7 +402,10 @@ public final class PianoAnalytics {
 
     /// Delete offline data stored on device and keep only remaining days
     ///
-    /// - Parameter remaining: age of data which have to be kept (in days)
+    /// Events that are not sent yet are deleted too, even when the device is online: those tracked just before this call,
+    /// and those `sendOfflineData` was called for just before. Only `remaining` keeps them.
+    ///
+    /// - Parameter remaining: age of data which have to be kept (in days). Without it, everything is deleted
     public final func deleteOfflineData(remaining: Int? = nil) {
         let m = Model()
         m.storageDaysRemaining = remaining
